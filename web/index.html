@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gondon</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <span class="brand">gondon</span>
+  <nav id="tabs">
+    <button data-tab="dash">Dashboard</button>
+    <button data-tab="agents">Agents</button>
+    <button data-tab="chat">Orchestrator<span id="appr-badge" class="badge" hidden></span></button>
+    <button data-tab="goals">Goals</button>
+    <button data-tab="memory">Memory</button>
+    <button data-tab="comms">Comms</button>
+  </nav>
+  <span id="hdr-stats" class="dim"></span>
+  <span id="conn" class="conn offline"><i></i><span>offline</span></span>
+</header>
+<main>
+  <section id="p-dash" class="pane">
+    <div class="cards">
+      <div class="card"><h3>Agents</h3><div id="d-agents"></div></div>
+      <div class="card"><h3>Goals</h3><div id="d-goals"></div></div>
+      <div class="card"><h3>Scheduler</h3><div id="d-sched"></div></div>
+      <div class="card"><h3>Process</h3><div id="d-proc"></div></div>
+      <div class="card"><h3>Models</h3><div id="d-models"></div></div>
+      <div class="card"><h3>Usage</h3><div id="d-usage"></div></div>
+    </div>
+    <div class="feedbox">
+      <div class="bar"><h3>Recent events</h3><select id="d-feed-kind" class="r"></select></div>
+      <div id="d-feed" class="list"></div>
+    </div>
+  </section>
+
+  <section id="p-agents" class="pane split">
+    <div class="col left">
+      <div class="bar">
+        <select id="al-status"></select>
+        <input id="al-q" type="search" placeholder="search name / objective">
+        <a id="al-parent" class="chip" hidden></a>
+        <span id="al-count" class="dim r"></span>
+        <button id="al-refresh" class="mini" title="refresh">↻</button>
+      </div>
+      <div id="al-vp" class="vp"><div id="al-space" class="vspace"></div></div>
+    </div>
+    <div class="col right">
+      <div id="ad-empty" class="empty dim">Select an agent</div>
+      <div id="ad-main" hidden>
+        <div id="ad-head"></div>
+        <div class="bar">
+          <button id="ad-int">Interrupt</button>
+          <button id="ad-term" class="danger">Terminate</button>
+          <label class="dim">priority <input id="ad-prio" type="number" step="1"></label>
+          <button id="ad-prio-set">Set</button>
+        </div>
+        <div class="sendbar top">
+          <textarea id="ad-msg" rows="2" placeholder="Steering message to agent (Ctrl+Enter to send)"></textarea>
+          <button id="ad-send">Send</button>
+        </div>
+        <div id="ad-tabs" class="subtabs">
+          <button data-t="conv">Conversation</button>
+          <button data-t="tools">Tool runs</button>
+          <button data-t="mail">Mail</button>
+        </div>
+        <div id="ad-body" class="scroll"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="p-chat" class="pane split">
+    <div class="col right">
+      <div class="bar"><h3>Orchestrator chat</h3></div>
+      <div id="c-log" class="scroll"></div>
+      <form id="c-form" class="sendbar">
+        <textarea id="c-text" rows="3" placeholder="Message the orchestrator (Ctrl+Enter to send)"></textarea>
+        <button type="submit">Send</button>
+      </form>
+    </div>
+    <div class="col side">
+      <div class="bar"><h3>Pending approvals</h3><span id="c-appr-n" class="badge"></span></div>
+      <div id="c-appr" class="list"></div>
+      <div class="bar"><h3>Limits</h3><button id="c-lim-reload" class="mini r" type="button" title="reload">↻</button></div>
+      <form id="c-lim"></form>
+    </div>
+  </section>
+
+  <section id="p-goals" class="pane split">
+    <div class="col right">
+      <div class="bar">
+        <input id="g-filter" type="search" placeholder="filter title / #id">
+        <button id="g-expand" class="mini">expand all</button>
+        <button id="g-collapse" class="mini">collapse all</button>
+        <button id="g-refresh" class="mini" title="refresh">↻</button>
+        <span id="g-sum" class="dim r"></span>
+      </div>
+      <div id="g-tree" class="list"></div>
+    </div>
+    <div class="col side">
+      <div class="bar"><h3>Goal</h3></div>
+      <div id="g-detail" class="scroll"></div>
+    </div>
+  </section>
+
+  <section id="p-memory" class="pane split">
+    <div class="col right">
+      <form id="m-form" class="bar">
+        <input id="m-q" type="search" placeholder="query (empty = recent)">
+        <input id="m-kind" placeholder="kind" size="8">
+        <input id="m-tag" placeholder="tag" size="8">
+        <input id="m-agent" type="number" placeholder="agent" style="width:70px">
+        <button type="submit">Search</button>
+        <span id="m-n" class="dim r"></span>
+      </form>
+      <div id="m-list" class="list"></div>
+    </div>
+    <div class="col side">
+      <div class="bar"><h3>Memory events</h3><button id="m-ev-refresh" class="mini r" title="refresh">↻</button></div>
+      <div id="m-ev" class="list"></div>
+    </div>
+  </section>
+
+  <section id="p-comms" class="pane split">
+    <div class="col left narrow">
+      <div class="bar"><h3>Channels</h3><button id="k-chan-refresh" class="mini r" title="refresh">↻</button></div>
+      <div id="k-chans" class="list"></div>
+    </div>
+    <div class="col right">
+      <div class="bar">
+        <b id="k-cur"></b>
+        <input id="k-agent" type="number" placeholder="agent id" style="width:90px">
+        <label class="dim"><input id="k-pause" type="checkbox"> pause</label>
+        <span id="k-n" class="dim r"></span>
+      </div>
+      <div id="k-list" class="list"></div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

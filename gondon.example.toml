@@ -1,0 +1,86 @@
+# Gondon configuration. Copy to gondon.toml and adjust.
+
+bind = "127.0.0.1:7777"
+data_dir = "gondon-data"   # SQLite database (state, conversations, knowledge, mail)
+workspace = "workspace"    # shared directory for file and shell tools
+
+[models]
+orchestrator = "anthropic/claude-sonnet-4-5"      # "provider/model"
+subagent = "openrouter/openai/gpt-4.1-mini"
+failover = ["openai/gpt-4.1-mini"]                 # tried in order when a model exhausts retries
+
+[models.tiers]                                     # spawn_agents(complexity = ...)
+low = "openrouter/openai/gpt-4.1-nano"
+medium = "openrouter/openai/gpt-4.1-mini"
+high = "anthropic/claude-sonnet-4-5"
+
+[[providers]]
+name = "anthropic"
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+max_concurrency = 8        # simultaneous requests; independent of agent count
+max_retries = 3
+timeout_s = 300
+[providers.models."claude-sonnet-4-5"]
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+context_tokens = 200000
+max_output_tokens = 8192
+# extra = { reasoning_effort = "low" }   # merged into each request body (provider-specific knobs)
+
+[[providers]]
+name = "openrouter"
+kind = "openai"            # any OpenAI-compatible /chat/completions endpoint
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+max_concurrency = 64
+[providers.models."openai/gpt-4.1-mini"]
+input_per_mtok = 0.4
+output_per_mtok = 1.6
+context_tokens = 1000000
+max_output_tokens = 4096
+[providers.models."openai/gpt-4.1-nano"]
+input_per_mtok = 0.1
+output_per_mtok = 0.4
+context_tokens = 1000000
+
+[[providers]]
+name = "openai"
+kind = "openai"
+api_key_env = "OPENAI_API_KEY"
+max_concurrency = 32
+
+# Local models work too, e.g. Ollama:
+# [[providers]]
+# name = "ollama"
+# kind = "openai"
+# base_url = "http://127.0.0.1:11434/v1"
+# max_concurrency = 2
+
+[limits]                   # adjustable live from the GUI
+max_active = 64            # agents running a turn at once
+max_agents = 1000          # live agents
+max_depth = 4              # hierarchy depth below the orchestrator
+max_children = 16          # per subagent
+max_turns = 40             # model turns per attempt
+
+[tools]
+shell_orchestrator = "ask" # allow | ask (operator approves in GUI) | deny
+shell_subagent = "ask"
+file_write_subagent = "allow"
+network_subagent = "allow"
+shell_sandbox = true       # macOS sandbox-exec / Linux bwrap: writes confined to workspace
+shell_network = false
+shell_timeout_s = 120
+output_chars = 12000       # tool output kept in context
+fetch_max_bytes = 4194304
+fetch_allow_private = false
+context_tokens = 32000     # used when the model has no context_tokens entry
+mailbox_capacity = 64
+
+[memory]
+# model_dir = "models/potion-base-8M"   # Model2Vec static model dir (model.safetensors + tokenizer.json)
+hash_dim = 384                          # built-in hashed embedder when model_dir is unset
+dedup_threshold = 0.97
+retention_days = 0                      # 0 = keep; verified entries are never purged
+max_entries = 200000
