@@ -50,8 +50,16 @@ Command-line options:
 |---|---|---|---|
 | Builds and runs | yes | yes | yes (native `.exe`; or WSL2) |
 | `shell` runs | `sh -c` | `sh -c` | Git-for-Windows `sh` if on `PATH`, else PowerShell (reported in the result's `shell` field) |
-| `shell` OS sandbox | `sandbox-exec` | `bwrap` if installed | none: cwd, scrubbed env, timeouts and the `allow`/`ask`/`deny` policy only. Keep `shell_subagent = "ask"` or use WSL2 for isolation |
-| Kill on timeout/cancel | whole descendant tree | whole descendant tree | `taskkill /T` (process tree) |
+| `shell` OS sandbox | `sandbox-exec` | `bwrap` if installed | built in (`job+low-integrity`), see below |
+| Writes outside workspace | blocked | blocked | blocked |
+| Network off unless `shell_network` | yes | yes | no (needs admin/AppContainer) |
+| Kill on timeout/cancel | whole descendant tree | whole descendant tree | job object (kill-on-close, no breakaway) |
+
+**Windows sandbox** (`src/sandbox_win.rs`; stock Win32 APIs, no admin rights, no drivers). `gondon.exe __sandbox <program> <args…>` wraps the shell the same way `sandbox-exec` does on macOS:
+- **Restricted token:** every privilege except SeChangeNotify is removed, Administrators is made deny-only, and the integrity level is lowered to **Low**. Mandatory integrity control then blocks writes to anything not labelled Low: the user profile, Program Files, most of the registry, and every normal process, so it can't inject code or send input to their windows.
+- **Workspace label:** the workspace is labelled Low (`S:(ML;OICI;NW;;;LW)`, inherited by new files). `TEMP`/`TMP` point at `workspace\.gondon-tmp`, which makes the workspace the only writable tree. Reads are not restricted, matching macOS.
+- **Job object:** the command starts suspended, joins a job, then resumes. The job has kill-on-close, allows no breakaway, and sets UI limits: no clipboard, desktop switching, global atoms, shutdown or system settings. Killing the launcher kills everything the command started.
+- **Fails closed:** if the workspace can't be labelled, the tool returns an error and does not run unsandboxed. Set `shell_sandbox = false` to opt out.
 
 Cross-compile a Windows binary from macOS or Linux with `rustup target add x86_64-pc-windows-gnu` and mingw-w64, then `cargo build --release --target x86_64-pc-windows-gnu`. CI runs the full test suite on all three platforms (`.github/workflows/ci.yml`).
 
@@ -159,7 +167,7 @@ Tools are exposed according to permission bits. Children can only narrow their p
 | `report_progress`, `complete_task`, `fail_task` | Goal lifecycle, subagents only (the orchestrator has no goal and can never end itself); results are structured JSON |
 | `wait` | Timed sleep for supervision; wakes with a subtree status report (see Waking rules) |
 | `memory_publish`, `memory_search`, `memory_get`, `memory_review` | Shared knowledge |
-| `shell` | Runs in the workspace with a scrubbed env and a timeout; on timeout or cancel the whole process tree is killed, including descendants that moved to their own process group (`timeout`, `setsid`). Output is capped. **Sandboxed** on macOS (`sandbox-exec`: writes only to the workspace and tmp, network off unless `shell_network`) and on Linux (`bwrap` if installed). See Platforms for Windows |
+| `shell` | Runs in the workspace with a scrubbed env and a timeout; on timeout or cancel the whole process tree is killed, including descendants that moved to their own process group (`timeout`, `setsid`). Output is capped. **Sandboxed** on macOS (`sandbox-exec`: writes only to the workspace and tmp, network off unless `shell_network`), on Linux (`bwrap` if installed), and on Windows (job object + low-integrity token; see Platforms) |
 | `read_file`, `write_file`, `list_dir`, `delete_file` | Confined to the workspace; symlinks and `..` escapes are rejected |
 | `web_search` | DuckDuckGo HTML endpoint. Gives titles, unwrapped URLs, and snippets. Globally rate-limited |
 | `fetch_url` | Readable-text extraction (main/article, drops nav/scripts) plus links. SSRF guard: private, loopback, link-local and CGNAT addresses are blocked, DNS is pinned to the vetted address, every redirect is re-checked, and size is capped |

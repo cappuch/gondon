@@ -12,7 +12,7 @@ use tokio::process::Command;
 pub fn tools() -> Vec<FnTool> {
     let mut t = tool(
         "shell",
-        "Run a shell command in the workspace: `sh -c` on macOS/Linux; on Windows Git-for-Windows `sh` if installed, else PowerShell (the `shell` field of the result says which). Returns exit code, stdout, stderr, duration. On macOS/Linux writes outside the workspace and (by default) network are blocked by the sandbox.",
+        "Run a shell command in the workspace: `sh -c` on macOS/Linux; on Windows Git-for-Windows `sh` if installed, else PowerShell (the `shell` field of the result says which). Returns exit code, stdout, stderr, duration. When sandboxed (the `sandbox` field), writes outside the workspace are blocked; on macOS/Linux network is also blocked by default. Use the workspace (or $TMPDIR/%TEMP%) for scratch files.",
         json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"workspace-relative"},"timeout_s":{"type":"integer"}},"required":["command"]}),
         perm::SHELL,
         false,
@@ -41,14 +41,15 @@ async fn read_capped<R: AsyncRead + Unpin>(mut r: R) -> (Vec<u8>, usize) {
     (out, total)
 }
 
-/// Builds the command and names the sandbox applied ("sandbox-exec", "bwrap" or "none") and the shell used.
+/// Builds the command and names the sandbox applied ("sandbox-exec", "bwrap", "job+low-integrity" or "none")
+/// and the shell used. Errors only when a requested sandbox cannot be set up (fail closed).
 fn command(
     ws: &Path,
     cwd: &Path,
     cmd: &str,
     sandbox: bool,
     network: bool,
-) -> (Command, &'static str, &'static str) {
+) -> Result<(Command, &'static str, &'static str), String> {
     #[cfg(unix)]
     {
         if sandbox && cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
@@ -64,7 +65,7 @@ fn command(
                 .arg("-c")
                 .arg(cmd)
                 .current_dir(cwd);
-            return (c, "sandbox-exec", "sh");
+            return Ok((c, "sandbox-exec", "sh"));
         }
         if sandbox
             && cfg!(target_os = "linux")
@@ -88,40 +89,70 @@ fn command(
                 c.arg("--unshare-net");
             }
             c.arg("--chdir").arg(cwd).args(["/bin/sh", "-c", cmd]);
-            return (c, "bwrap", "sh");
+            return Ok((c, "bwrap", "sh"));
         }
         let _ = (ws, network);
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(cmd).current_dir(cwd);
-        (c, "none", "sh")
+        Ok((c, "none", "sh"))
     }
     #[cfg(windows)]
     {
-        // No OS sandbox on Windows: confinement is cwd + scrubbed env + timeouts, and the `shell` policy gate.
-        let _ = (ws, sandbox, network);
-        let (mut c, shell) = match which("sh.exe") {
-            Some(sh) => {
-                let mut c = Command::new(sh);
-                c.arg("-c").arg(cmd);
-                (c, "sh")
-            }
+        let _ = network; // not filterable without admin rights; see sandbox_win
+        let (exe, args, shell): (std::path::PathBuf, Vec<&str>, _) = match which("sh.exe") {
+            Some(sh) => (sh, vec!["-c", cmd], "sh"),
             None => {
-                let mut c = Command::new("powershell.exe");
-                c.args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    cmd,
-                ]);
-                (c, "powershell")
+                let ps = which("powershell.exe").unwrap_or_else(|| {
+                    Path::new(
+                        &std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+                    )
+                    .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+                });
+                (
+                    ps,
+                    vec![
+                        "-NoLogo",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        cmd,
+                    ],
+                    "powershell",
+                )
             }
         };
-        c.current_dir(cwd);
-        (c, "none", shell)
+        if !sandbox {
+            let mut c = Command::new(exe);
+            c.args(args).current_dir(cwd);
+            return Ok((c, "none", shell));
+        }
+        static PREPARED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        PREPARED
+            .get_or_init(|| crate::sandbox_win::prepare(ws).map_err(|e| e.to_string()))
+            .clone()
+            .map_err(|e| {
+                format!("sandbox setup failed ({e}); fix it or set tools.shell_sandbox = false")
+            })?;
+        let me = std::env::current_exe().map_err(|e| format!("sandbox launcher: {e}"))?;
+        let mut c = Command::new(me);
+        c.arg(crate::sandbox_win::LAUNCHER_ARG)
+            .arg(exe)
+            .args(args)
+            .current_dir(cwd);
+        Ok((c, crate::sandbox_win::NAME, shell))
     }
+}
+
+/// Writable temp dir for commands: inside the workspace under the Windows sandbox (the only Low-labelled tree).
+fn temp_dir(ws: &Path, sandbox: &str) -> std::path::PathBuf {
+    if sandbox == "none" || cfg!(unix) {
+        return std::env::temp_dir();
+    }
+    let t = ws.join(".gondon-tmp");
+    let _ = std::fs::create_dir_all(&t);
+    t
 }
 
 fn which(bin: &str) -> Option<std::path::PathBuf> {
@@ -133,7 +164,7 @@ fn which(bin: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Environment passed to commands: only what shells and toolchains need, with HOME pointed at the workspace.
-fn scrub_env(c: &mut Command, ws: &Path, agent: u32) {
+fn scrub_env(c: &mut Command, ws: &Path, tmp: &Path, agent: u32) {
     c.env_clear();
     #[cfg(windows)]
     const KEEP: &[&str] = &[
@@ -143,8 +174,6 @@ fn scrub_env(c: &mut Command, ws: &Path, agent: u32) {
         "SystemDrive",
         "WINDIR",
         "ComSpec",
-        "TEMP",
-        "TMP",
         "NUMBER_OF_PROCESSORS",
         "PROCESSOR_ARCHITECTURE",
         "ProgramFiles",
@@ -167,11 +196,11 @@ fn scrub_env(c: &mut Command, ws: &Path, agent: u32) {
         .env("TERM", "dumb")
         .env("GONDON_AGENT", agent.to_string());
     #[cfg(unix)]
-    c.env("TMPDIR", std::env::temp_dir())
-        .env("LANG", "C.UTF-8")
-        .process_group(0);
+    c.env("TMPDIR", tmp).env("LANG", "C.UTF-8").process_group(0);
     #[cfg(windows)]
-    c.creation_flags(0x0000_0200 | 0x0800_0000); // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    c.env("TEMP", tmp)
+        .env("TMP", tmp)
+        .creation_flags(0x0000_0200 | 0x0800_0000); // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
 }
 
 /// Kills the command and everything it started, including descendants that moved to their own process
@@ -229,8 +258,11 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
             .clamp(1, 3600),
     );
     let (mut command, sandbox, shell_name) =
-        command(&ws, &cwd, cmd, cfg.shell_sandbox, cfg.shell_network);
-    scrub_env(&mut command, &ws, c.agent.id);
+        match command(&ws, &cwd, cmd, cfg.shell_sandbox, cfg.shell_network) {
+            Ok(c) => c,
+            Err(e) => return ToolOut::err(e),
+        };
+    scrub_env(&mut command, &ws, &temp_dir(&ws, sandbox), c.agent.id);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

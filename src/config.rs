@@ -175,7 +175,7 @@ pub struct ToolsCfg {
     pub shell_subagent: Policy,
     pub file_write_subagent: Policy,
     pub network_subagent: Policy,
-    /// Wrap shell commands in an OS sandbox (macOS sandbox-exec, Linux bwrap if installed).
+    /// Wrap shell commands in an OS sandbox (macOS sandbox-exec, Linux bwrap if installed, Windows job object + low-integrity token).
     pub shell_sandbox: bool,
     /// Allow network inside sandboxed shell.
     pub shell_network: bool,

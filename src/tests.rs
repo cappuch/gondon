@@ -701,6 +701,44 @@ async fn shell_runs_in_workspace_and_timeout_kills() {
     assert_eq!(slept["reason"], "timeout");
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_sandbox_confines_writes_to_workspace() {
+    let outside = std::env::temp_dir().join(format!("gondon-outside-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&outside);
+    let target = outside.display().to_string().replace('\\', "/");
+    let seen = Arc::new(Mutex::new(vec![]));
+    let s2 = seen.clone();
+    let fake = Fake::workers(0, move |c| {
+        *s2.lock() = tool_texts(c.msgs);
+        match c.n {
+            0 => tools(vec![("shell", json!({"command": "echo hi > inside.txt"}))]),
+            1 => tools(vec![(
+                "shell",
+                json!({"command": format!("echo bad > '{target}'")}),
+            )]),
+            _ => complete("done"),
+        }
+    });
+    let rt = start(config(&test_dir("win-sandbox")), fake).await;
+    let a = rt.spawn(&orch(&rt), vec![spec("sandbox")]).unwrap();
+    let id = a[0]["agent_id"].as_u64().unwrap() as AgentId;
+    until(&rt, "completes", || status(&rt, id) == Status::Completed).await;
+    let first: Value = serde_json::from_str(&seen.lock()[0].1).unwrap();
+    assert_eq!(first["sandbox"], "job+low-integrity", "{first}");
+    assert!(
+        rt.workspace.join("inside.txt").exists(),
+        "workspace must stay writable: {first}"
+    );
+    let escaped = outside.exists();
+    let _ = std::fs::remove_file(&outside);
+    assert!(
+        !escaped,
+        "sandboxed shell wrote outside the workspace: {:?}",
+        seen.lock()[1]
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_kills_descendants_that_left_the_process_group() {
