@@ -82,6 +82,8 @@ pub fn router(rt: Arc<Runtime>) -> Router {
             "/api/limits",
             get(|State(rt): S| async move { limits_json(&rt) }).post(set_limits),
         )
+        .route("/api/files", get(files_list))
+        .route("/api/files/read", get(files_read))
         .route("/api/approvals", get(approvals))
         .route("/api/restart", post(restart))
         .route("/api/approvals/{id}", post(resolve_approval))
@@ -219,6 +221,95 @@ async fn agent(State(rt): S, Path(id): Path<AgentId>) -> R {
     Ok(Json(
         rt.registry.get(id).ok_or_else(|| nf("agent"))?.detail(),
     ))
+}
+
+// ───────── workspace file browser (read-only) ─────────
+
+const FILES_MAX_ENTRIES: usize = 5000;
+const FILES_MAX_READ: u64 = 2 * 1024 * 1024;
+
+fn mtime_ms(md: &std::fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Flat listing of the workspace: `[{path, dir, size, mtime}]`, paths relative with `/`.
+/// Symlinks are skipped so the walk never leaves the workspace.
+async fn files_list(State(rt): S) -> R {
+    let root = rt.workspace.clone();
+    let (items, truncated) = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut stack = vec![root.clone()];
+        let mut truncated = false;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                if out.len() >= FILES_MAX_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let p = e.path();
+                let Ok(rel) = p.strip_prefix(&root) else { continue };
+                let rel = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let md = e.metadata().ok();
+                let size = md.as_ref().map_or(0, |m| m.len());
+                let mtime = md.as_ref().map_or(0, mtime_ms);
+                if ft.is_dir() {
+                    stack.push(p);
+                }
+                out.push(json!({"path": rel, "dir": ft.is_dir(), "size": size, "mtime": mtime}));
+            }
+        }
+        (out, truncated)
+    })
+    .await
+    .map_err(ise)?;
+    Ok(Json(json!({"items": items, "truncated": truncated})))
+}
+
+#[derive(Deserialize)]
+struct FileQ {
+    path: String,
+}
+
+/// Reads one workspace file as text (first 2 MiB). Paths go through the same
+/// confinement check as the agents' file tools.
+async fn files_read(State(rt): S, Q(q): Q<FileQ>) -> R {
+    let path = crate::tools::fs::resolve(&rt.workspace, &q.path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let rel = q.path.clone();
+    let v = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let md = std::fs::metadata(&path).map_err(|_| nf("file"))?;
+        if !md.is_file() {
+            return Err((StatusCode::BAD_REQUEST, "not a file".into()));
+        }
+        use std::io::Read;
+        let mut buf = Vec::new();
+        std::fs::File::open(&path)
+            .map_err(ise)?
+            .take(FILES_MAX_READ)
+            .read_to_end(&mut buf)
+            .map_err(ise)?;
+        let binary = buf.iter().take(8192).any(|&b| b == 0);
+        let text = if binary { String::new() } else { String::from_utf8_lossy(&buf).into_owned() };
+        Ok(json!({
+            "path": rel, "size": md.len(), "mtime": mtime_ms(&md),
+            "binary": binary, "truncated": md.len() > FILES_MAX_READ, "text": text,
+        }))
+    })
+    .await
+    .map_err(ise)??;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

@@ -724,10 +724,86 @@
 
   // ───────────────────────── orchestrator chat / approvals / limits ─────────────────────────
   const C = { items: [], pend: [], appr: new Map(), lim: null };
+  // Minimal markdown → DOM. Builds nodes with h(), so model output never touches innerHTML.
+  // Supports headings, paragraphs, lists, fenced code, blockquotes, tables, rules, **bold**, *italic*, `code`, [links](http…).
+  function mdInline(s) {
+    const out = [], re = /(`[^`]+`)|(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|__[^_]+__)|(\*[^*\s][^*]*\*|_[^_\s][^_]*_)|(\[[^\]]+\]\([^)\s]+\))|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+    let i = 0, m;
+    while ((m = re.exec(s))) {
+      if (m.index > i) out.push(s.slice(i, m.index));
+      const t = m[0];
+      if (m[1]) out.push(h('code', null, t.slice(1, -1)));
+      else if (m[2]) out.push(t.startsWith('***') ? h('strong', null, h('em', null, mdInline(t.slice(3, -3)))) : h('strong', null, mdInline(t.slice(2, -2))));
+      else if (m[3]) out.push(h('em', null, mdInline(t.slice(1, -1))));
+      else {
+        let label = t, url = t;
+        if (m[4]) { const k = t.indexOf(']('); label = t.slice(1, k); url = t.slice(k + 2, -1); }
+        out.push(/^https?:\/\//i.test(url) ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, m[4] ? mdInline(label) : label) : t);
+      }
+      i = m.index + t.length;
+    }
+    if (i < s.length) out.push(s.slice(i));
+    return out;
+  }
+  function md(src) {
+    const L = String(src || '').replace(/\r\n?/g, '\n').split('\n'), out = [];
+    const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+    const isList = l => /^\s*([-*+]|\d+[.)])\s+/.test(l);
+    for (let i = 0; i < L.length;) {
+      const l = L[i];
+      if (!l.trim()) { i++; continue; }
+      let m;
+      if ((m = l.match(/^\s*(```|~~~)\s*(\S*)/))) {
+        const fence = m[1], buf = [];
+        for (i++; i < L.length && !L[i].trim().startsWith(fence); i++) buf.push(L[i]);
+        i++;
+        out.push(h('pre', null, h('code', null, buf.join('\n'))));
+      } else if ((m = l.match(/^\s*(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+        out.push(h('h' + Math.min(m[1].length + 1, 6), null, mdInline(m[2]))); i++;
+      } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) {
+        out.push(h('hr')); i++;
+      } else if (/^\s*>/.test(l)) {
+        const buf = [];
+        for (; i < L.length && /^\s*>/.test(L[i]); i++) buf.push(L[i].replace(/^\s*>\s?/, ''));
+        out.push(h('blockquote', null, md(buf.join('\n'))));
+      } else if (l.includes('|') && i + 1 < L.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(L[i + 1])) {
+        const head = cells(l); i += 2;
+        const rows = [];
+        for (; i < L.length && L[i].includes('|') && L[i].trim(); i++) rows.push(cells(L[i]));
+        out.push(h('div', { class: 'mdtw' }, h('table', null,
+          h('thead', null, h('tr', null, head.map(c => h('th', null, mdInline(c))))),
+          h('tbody', null, rows.map(r => h('tr', null, head.map((_, k) => h('td', null, mdInline(r[k] || '')))))))));
+      } else if (isList(l)) {
+        const ordered = /^\s*\d/.test(l), items = [];
+        const base = l.match(/^\s*/)[0].length;
+        for (; i < L.length; i++) {
+          const x = L[i];
+          if (isList(x) && x.match(/^\s*/)[0].length <= base + 1) items.push([x.replace(/^\s*([-*+]|\d+[.)])\s+/, '')]);
+          else if (x.trim() && /^\s+/.test(x) && items.length) items[items.length - 1].push(x.replace(/^\s{0,4}/, ''));
+          else if (!x.trim() && i + 1 < L.length && /^\s+/.test(L[i + 1]) && items.length) items[items.length - 1].push('');
+          else break;
+        }
+        out.push(h(ordered ? 'ol' : 'ul', null, items.map(it => {
+          let k = 1;
+          while (k < it.length && it[k].trim() && !isList(it[k]) && !/^\s*(```|~~~|>|#{1,6}\s)/.test(it[k])) k++;
+          const first = it.slice(0, k).map(x => x.trim()).join(' '), rest = it.slice(k);
+          return h('li', null, mdInline(first), rest.some(r => r.trim()) ? md(rest.join('\n')) : null);
+        })));
+      } else {
+        const buf = [];
+        for (; i < L.length && L[i].trim() && !/^\s*(#{1,6}\s|```|~~~|>)/.test(L[i]) && !isList(L[i]); i++) buf.push(L[i].trim());
+        if (!buf.length) { buf.push(L[i].trim()); i++; }
+        out.push(h('p', null, mdInline(buf.join(' '))));
+      }
+    }
+    return out;
+  }
+
   function chatMsg(m, pend) {
+    const rich = m.role === 'orchestrator' && !pend;
     return h('div', { class: `msg r-${m.role}${pend ? ' pend' : ''}` },
       h('div', { class: 'mh' }, h('b', null, m.role), pend ? h('span', { class: 'dim' }, 'sending…') : clk(m.ts)),
-      h('div', { class: 'mt' }, m.text || ''));
+      rich ? h('div', { class: 'mt md' }, md(m.text)) : h('div', { class: 'mt' }, m.text || ''));
   }
   function renderChat(bottom) {
     const log = $('#c-log'), stick = bottom || nearBottom(log);
@@ -1143,6 +1219,112 @@
     }
   }
   $('#restart-btn').addEventListener('click', restartAndResume);
+
+  // ───────────────────────── files (workspace explorer) ─────────────────────────
+  const F = { items: [], open: new Set(), sel: null, file: null, raw: false, sig: '', side: true };
+  try { F.open = new Set(JSON.parse(localStorage.getItem('gondon.f.open') || '[]')); } catch { /* storage off */ }
+  try { F.side = localStorage.getItem('gondon.f.side') !== '0'; } catch { /* storage off */ }
+  const fSave = () => { try { localStorage.setItem('gondon.f.open', JSON.stringify([...F.open])); } catch { /* storage off */ } };
+  const isMd = p => /\.(md|markdown)$/i.test(p);
+
+  function fTree() {
+    const root = { name: '', path: '', dir: true, kids: new Map() };
+    for (const it of F.items) {
+      const parts = it.path.split('/');
+      let n = root;
+      parts.forEach((part, i) => {
+        const p = parts.slice(0, i + 1).join('/');
+        if (!n.kids.has(part)) n.kids.set(part, { name: part, path: p, dir: i < parts.length - 1, kids: new Map() });
+        n = n.kids.get(part);
+      });
+      Object.assign(n, { dir: it.dir, size: it.size, mtime: it.mtime });
+    }
+    return root;
+  }
+  const fSorted = n => [...n.kids.values()].sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  function fMatches(n, q) {
+    if (!q) return true;
+    if (n.path.toLowerCase().includes(q)) return true;
+    return n.dir && [...n.kids.values()].some(k => fMatches(k, q));
+  }
+  function fRows(n, depth, q, out) {
+    for (const k of fSorted(n)) {
+      if (!fMatches(k, q)) continue;
+      const open = q ? true : F.open.has(k.path);
+      out.push(h('div', {
+        class: 'frow' + (k.dir ? ' fdir' : '') + (F.sel === k.path ? ' on' : ''),
+        style: `padding-left:${8 + depth * 14}px`, title: k.path,
+        onclick: () => {
+          if (k.dir) { F.open.has(k.path) ? F.open.delete(k.path) : F.open.add(k.path); fSave(); fRender(); }
+          else fOpen(k.path);
+        },
+      },
+        h('span', { class: 'fcar' }, k.dir ? (open ? '▾' : '▸') : ''),
+        h('span', { class: 'fico' }, k.dir ? (open ? '📂' : '📁') : (isMd(k.path) ? '📝' : '📄')),
+        h('span', { class: 'fname' }, k.name),
+        k.dir ? null : h('span', { class: 'dim fsz' }, fmtBytes(k.size))));
+      if (k.dir && open) fRows(k, depth + 1, q, out);
+    }
+    return out;
+  }
+  function fRender() {
+    const q = $('#f-filter').value.trim().toLowerCase();
+    const rows = fRows(fTree(), 0, q, []);
+    fill($('#f-tree'), rows.length ? rows : h('div', { class: 'empty dim' }, F.items.length ? 'no matches' : 'workspace is empty'));
+    const files = F.items.filter(i => !i.dir);
+    $('#f-sum').textContent = `${files.length} files · ${fmtBytes(files.reduce((s, i) => s + i.size, 0))}` + (F.trunc ? ' · list truncated' : '');
+  }
+  function fLayout() {
+    $('#f-side').hidden = !F.side;
+    $('#f-toggle').classList.toggle('on', F.side);
+  }
+  function loadFiles() {
+    return api('/api/files').then(r => {
+      const items = r.items || [];
+      const sig = items.map(i => `${i.path}|${i.size}|${i.mtime}`).sort().join('\n');
+      F.trunc = r.truncated;
+      if (sig !== F.sig) {
+        F.sig = sig; F.items = items;
+        if (tab === 'files') fRender();
+        // Reload the open file if an agent changed it.
+        const cur = F.file && items.find(i => i.path === F.file.path);
+        if (cur && cur.mtime !== F.file.mtime) fOpen(F.file.path, true);
+      }
+    }).catch(fail);
+  }
+  function fOpen(path, quiet) {
+    F.sel = path;
+    if (!quiet) { F.raw = false; fRender(); fill($('#f-view'), h('div', { class: 'empty dim' }, 'loading…')); }
+    api('/api/files/read' + qs({ path })).then(f => { if (F.sel === path) { F.file = f; fShow(); } }).catch(fail);
+  }
+  function fShow() {
+    const f = F.file, v = $('#f-view');
+    $('#f-path').textContent = f.path;
+    $('#f-meta').textContent = `${fmtBytes(f.size)} · modified ${new Date(f.mtime).toLocaleString()}`;
+    const doc = isMd(f.path) && !f.binary;
+    $('#f-raw').hidden = !doc;
+    $('#f-raw').textContent = F.raw ? 'rendered' : 'raw';
+    const top = v.scrollTop;
+    fill(v,
+      f.truncated ? h('div', { class: 'dim pad' }, 'showing the first 2 MB only') : null,
+      f.binary ? h('div', { class: 'empty dim' }, 'binary file, not shown')
+        : doc && !F.raw ? h('div', { class: 'mt md fdoc' }, md(f.text))
+        : h('pre', { class: 'fpre' }, f.text));
+    v.scrollTop = top;
+  }
+  $('#f-filter').addEventListener('input', debounce(fRender, 120));
+  $('#f-refresh').addEventListener('click', loadFiles);
+  $('#f-expand').addEventListener('click', () => { for (const i of F.items) if (i.dir) F.open.add(i.path); fSave(); fRender(); });
+  $('#f-collapse').addEventListener('click', () => { F.open.clear(); fSave(); fRender(); });
+  $('#f-raw').addEventListener('click', () => { F.raw = !F.raw; if (F.file) fShow(); });
+  $('#f-toggle').addEventListener('click', () => {
+    F.side = !F.side; fLayout();
+    try { localStorage.setItem('gondon.f.side', F.side ? '1' : '0'); } catch { /* storage off */ }
+  });
+  fLayout();
+  setInterval(() => { if (tab === 'files' && !document.hidden) loadFiles(); }, 4000);
+  loaders.files = loadFiles;
+  onShow.files = () => { fRender(); loadFiles(); };
 
   // ───────────────────────── boot ─────────────────────────
   setInterval(() => {

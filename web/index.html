@@ -16,6 +16,7 @@
     <button data-tab="goals">Goals</button>
     <button data-tab="memory">Memory</button>
     <button data-tab="comms">Comms</button>
+    <button data-tab="files">Files</button>
   </nav>
   <span id="hdr-stats" class="dim"></span>
   <span id="conn" class="conn offline"><i></i><span>offline</span></span>
@@ -140,6 +141,29 @@
         <span id="k-n" class="dim r"></span>
       </div>
       <div id="k-list" class="list"></div>
+    </div>
+  </section>
+
+  <section id="p-files" class="pane split">
+    <div id="f-side" class="col left narrow">
+      <div class="bar">
+        <input id="f-filter" type="search" placeholder="filter files">
+        <button id="f-expand" class="mini" title="expand all">+</button>
+        <button id="f-collapse" class="mini" title="collapse all">−</button>
+        <button id="f-refresh" class="mini" title="refresh">↻</button>
+      </div>
+      <div id="f-tree" class="list ftree"></div>
+      <div id="f-sum" class="dim fsum"></div>
+    </div>
+    <div class="col right">
+      <div class="bar">
+        <button id="f-toggle" class="mini" title="hide / show file explorer">◧</button>
+        <b id="f-path" class="fpath">no file selected</b>
+        <span id="f-meta" class="dim"></span>
+        <span class="r"></span>
+        <button id="f-raw" class="mini" hidden>raw</button>
+      </div>
+      <div id="f-view" class="scroll"><div class="empty dim">Select a file from the workspace</div></div>
     </div>
   </section>
 </main>
