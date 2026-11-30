@@ -141,6 +141,8 @@ pub trait Provider: Send + Sync {
 struct Slot {
     provider: Arc<dyn Provider>,
     sem: Arc<Semaphore>,
+    /// Current concurrency target; `sem` is resized toward it by `set_concurrency`.
+    limit: std::sync::atomic::AtomicUsize,
     cfg: ProviderCfg,
 }
 
@@ -181,12 +183,13 @@ impl ModelRouter {
                     None => Arc::new(scripted::Scripted::new(p.latency_ms)),
                 },
             };
-            let sem = Arc::new(Semaphore::new(p.max_concurrency.max(1)));
+            let n = p.max_concurrency.max(1);
             slots.insert(
                 p.name.clone(),
                 Slot {
                     provider,
-                    sem,
+                    sem: Arc::new(Semaphore::new(n)),
+                    limit: n.into(),
                     cfg: p.clone(),
                 },
             );
@@ -213,6 +216,33 @@ impl ModelRouter {
 
     pub fn known(&self, model_ref: &str) -> bool {
         self.slots.contains_key(split_model_ref(model_ref).0)
+    }
+
+    /// Current in-flight request limit per provider.
+    pub fn concurrency(&self) -> std::collections::BTreeMap<String, usize> {
+        self.slots
+            .iter()
+            .map(|(k, s)| (k.clone(), s.limit.load(Ordering::Relaxed)))
+            .collect()
+    }
+
+    /// Resizes a provider's in-flight limit live. Growing adds permits at once; shrinking reclaims
+    /// permits as running requests finish, so nothing in flight is cut off. Returns the applied value.
+    pub fn set_concurrency(&self, provider: &str, n: usize) -> Option<usize> {
+        let slot = self.slots.get(provider)?;
+        let n = n.clamp(1, 4096);
+        let old = slot.limit.swap(n, Ordering::SeqCst);
+        if n > old {
+            slot.sem.add_permits(n - old);
+        } else if n < old {
+            let sem = slot.sem.clone();
+            tokio::spawn(async move {
+                if let Ok(p) = sem.acquire_many_owned((old - n) as u32).await {
+                    p.forget();
+                }
+            });
+        }
+        Some(n)
     }
 
     /// Runs a request against `model_ref`, retrying transient errors with backoff, then each failover model.
@@ -340,5 +370,34 @@ pub(crate) fn http_error(status: reqwest::StatusCode, body: String) -> ModelErro
         ModelError::Retryable(msg)
     } else {
         ModelError::Fatal(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrency_resizes_live_without_cutting_inflight() {
+        let r = ModelRouter::new(&Config::default(), None).unwrap();
+        let slot = &r.slots["scripted"];
+        let start = slot.sem.available_permits();
+        // Two requests in flight, then shrink to 3: permits come back only as those finish.
+        let held = slot.sem.clone().acquire_many_owned(2).await.unwrap();
+        assert_eq!(r.set_concurrency("scripted", 3), Some(3));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            slot.sem.available_permits(),
+            1,
+            "shrink reclaims only free permits first (start {start})"
+        );
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(slot.sem.available_permits(), 3);
+        // Growing is immediate.
+        r.set_concurrency("scripted", 128);
+        assert_eq!(slot.sem.available_permits(), 128);
+        assert_eq!(r.concurrency()["scripted"], 128);
+        assert_eq!(r.set_concurrency("nope", 5), None);
     }
 }

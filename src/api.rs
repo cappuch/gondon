@@ -80,7 +80,7 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .route("/api/chat", get(chat_history).post(chat))
         .route(
             "/api/limits",
-            get(|State(rt): S| async move { Json(json!(*rt.limits.read())) }).post(set_limits),
+            get(|State(rt): S| async move { limits_json(&rt) }).post(set_limits),
         )
         .route("/api/approvals", get(approvals))
         .route("/api/approvals/{id}", post(resolve_approval))
@@ -418,27 +418,50 @@ struct LimitsPatch {
     max_depth: Option<u8>,
     max_children: Option<usize>,
     max_turns: Option<u32>,
+    /// In-flight request limit per provider name, e.g. `{"misery": 128}`; applied live.
+    provider_concurrency: Option<std::collections::HashMap<String, usize>>,
 }
 
-async fn set_limits(State(rt): S, Json(p): Json<LimitsPatch>) -> Json<Value> {
-    let mut l = rt.limits.write();
-    if let Some(v) = p.max_active {
-        l.max_active = v.clamp(1, 4096);
-        rt.sched.set_max_active(l.max_active);
+fn limits_json(rt: &Runtime) -> Json<Value> {
+    let mut v = json!(*rt.limits.read());
+    v["provider_concurrency"] = json!(rt.models.concurrency());
+    Json(v)
+}
+
+async fn set_limits(
+    State(rt): S,
+    Json(p): Json<LimitsPatch>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if let Some(pc) = &p.provider_concurrency
+        && let Some(bad) = pc
+            .keys()
+            .find(|k| !rt.models.concurrency().contains_key(*k))
+    {
+        return Err((StatusCode::BAD_REQUEST, format!("unknown provider {bad}")));
     }
-    if let Some(v) = p.max_agents {
-        l.max_agents = v.max(1);
+    {
+        let mut l = rt.limits.write();
+        if let Some(v) = p.max_active {
+            l.max_active = v.clamp(1, 4096);
+            rt.sched.set_max_active(l.max_active);
+        }
+        if let Some(v) = p.max_agents {
+            l.max_agents = v.max(1);
+        }
+        if let Some(v) = p.max_depth {
+            l.max_depth = v.min(16);
+        }
+        if let Some(v) = p.max_children {
+            l.max_children = v.max(1);
+        }
+        if let Some(v) = p.max_turns {
+            l.max_turns = v;
+        }
     }
-    if let Some(v) = p.max_depth {
-        l.max_depth = v.min(16);
+    for (name, n) in p.provider_concurrency.unwrap_or_default() {
+        rt.models.set_concurrency(&name, n);
     }
-    if let Some(v) = p.max_children {
-        l.max_children = v.max(1);
-    }
-    if let Some(v) = p.max_turns {
-        l.max_turns = v;
-    }
-    Json(json!(*l))
+    Ok(limits_json(&rt))
 }
 
 async fn approvals(State(rt): S) -> Json<Value> {
