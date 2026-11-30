@@ -11,108 +11,121 @@
 html, body { margin:0; height:100%; background:radial-gradient(1200px 600px at 50% -10%, #1a2433 0%, var(--bg) 60%); color:var(--fg);
   font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; }
 body { display:flex; align-items:center; justify-content:center; }
-.card { width:min(420px, 92vw); padding:34px 30px 28px; background:var(--bg2); border:1px solid var(--bd); border-radius:14px;
+.card { width:min(420px, 94vw); padding:34px clamp(14px, 5vw, 30px) 28px; background:var(--bg2); border:1px solid var(--bd); border-radius:14px;
   box-shadow:0 20px 60px rgba(0,0,0,.45); text-align:center; }
 .brand { font-weight:800; letter-spacing:1px; color:var(--acc); font-size:22px; }
 .sub { color:var(--dim); margin:6px 0 26px; }
-.pin { display:flex; gap:10px; justify-content:center; }
-.pin input { width:48px; height:60px; border-radius:10px; border:1px solid var(--bd); background:var(--bg3); color:var(--fg);
-  font:600 26px var(--mono); text-align:center; caret-color:var(--acc); outline:none; transition:border-color .12s, box-shadow .12s, transform .12s; }
-.pin input:focus { border-color:var(--acc); box-shadow:0 0 0 3px rgba(88,166,255,.25); }
-.pin input.filled { border-color:#3b4a5e; }
-.pin.ok input { border-color:var(--ok); box-shadow:0 0 0 3px rgba(63,185,80,.25); }
-.pin.bad input { border-color:var(--err); }
+/* One real input (all typing, paste, autofill, Enter) laid over six drawn boxes. */
+.field { position:relative; display:block; }
+/* Boxes shrink with the viewport so six always fit inside the card on phones. */
+.pin { display:flex; gap:clamp(6px, 2vw, 10px); justify-content:center; pointer-events:none; }
+.pin span { width:clamp(36px, 11vw, 48px); height:clamp(48px, 14vw, 60px); border-radius:10px; border:1px solid var(--bd); background:var(--bg3);
+  display:flex; align-items:center; justify-content:center; font:600 26px var(--mono); transition:border-color .12s, box-shadow .12s; }
+.pin span.filled { border-color:#3b4a5e; }
+.pin span.cur { border-color:var(--acc); box-shadow:0 0 0 3px rgba(88,166,255,.25); }
+.pin span.cur::after { content:""; width:2px; height:28px; background:var(--acc); animation:blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity:0 } }
+.field input { position:absolute; inset:0; width:100%; height:100%; opacity:0; border:0; font-size:16px; /* 16px: no iOS zoom */
+  color:transparent; background:transparent; caret-color:transparent; letter-spacing:40px; }
+.field:not(.focus) .pin span.cur { border-color:var(--bd); box-shadow:none; }
+.field:not(.focus) .pin span.cur::after { display:none; }
+.pin.ok span { border-color:var(--ok); box-shadow:0 0 0 3px rgba(63,185,80,.25); }
+.pin.bad span { border-color:var(--err); }
 .pin.bad { animation:shake .38s; }
 @keyframes shake { 0%,100%{transform:translateX(0)} 20%{transform:translateX(-9px)} 40%{transform:translateX(8px)} 60%{transform:translateX(-6px)} 80%{transform:translateX(4px)} }
-.msg { min-height:20px; margin-top:18px; color:var(--dim); font-size:13px; }
+button { margin-top:22px; width:100%; height:42px; border-radius:10px; border:1px solid #2f81f7; background:#1f6feb; color:#fff;
+  font:600 14px system-ui,-apple-system,"Segoe UI",sans-serif; cursor:pointer; }
+button:disabled { opacity:.55; cursor:default; }
+.msg { min-height:20px; margin-top:14px; color:var(--dim); font-size:13px; }
 .msg.err { color:var(--err); }
 .msg.ok { color:var(--ok); }
-.pin input:disabled { opacity:.6; }
 </style>
 </head>
 <body>
-<form class="card" id="f" autocomplete="off">
+<form class="card" id="f" autocomplete="off" novalidate>
   <div class="brand">GONDON</div>
   <div class="sub">Enter PIN to continue</div>
-  <div class="pin" id="pin"></div>
-  <div class="msg" id="msg"></div>
+  <label class="field" id="field">
+    <div class="pin" id="pin" aria-hidden="true"></div>
+    <input id="code" name="pin" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code"
+      maxlength="6" aria-label="PIN" autofocus>
+  </label>
+  <button id="go" type="submit">Unlock</button>
+  <div class="msg" id="msg" role="status"></div>
 </form>
 <script>
-const N = 6, pin = document.getElementById('pin'), msg = document.getElementById('msg');
-const boxes = Array.from({ length: N }, (_, i) => {
-  const b = document.createElement('input');
-  Object.assign(b, { inputMode: 'numeric', maxLength: 1, autocomplete: i ? 'off' : 'one-time-code', ariaLabel: `PIN digit ${i + 1}` });
-  pin.appendChild(b);
-  return b;
-});
-const value = () => boxes.map(b => b.value).join('');
-const sync = () => boxes.forEach(b => b.classList.toggle('filled', !!b.value));
-const focus = i => { const b = boxes[Math.max(0, Math.min(N - 1, i))]; b.focus(); b.select(); };
+const N = 6;
+const f = document.getElementById('f'), field = document.getElementById('field'), input = document.getElementById('code');
+const pin = document.getElementById('pin'), msg = document.getElementById('msg'), go = document.getElementById('go');
+const boxes = Array.from({ length: N }, () => pin.appendChild(document.createElement('span')));
 
-// Writes digits starting at box i, advancing focus; submits once all boxes are filled.
-function fill(i, digits) {
-  for (const d of digits) { if (i >= N) break; boxes[i++].value = d; }
-  sync();
-  if (value().length === N) submit(); else focus(i);
+function render() {
+  const v = input.value;
+  boxes.forEach((b, i) => {
+    b.textContent = v[i] || '';
+    b.classList.toggle('filled', i < v.length);
+    b.classList.toggle('cur', i === Math.min(v.length, N - 1) && v.length < N);
+  });
 }
 
-boxes.forEach((b, i) => {
-  b.addEventListener('input', () => {
-    const d = b.value.replace(/\D/g, '');
-    b.value = '';
-    if (d) fill(i, d); else sync();
-  });
-  b.addEventListener('keydown', e => {
-    if (e.key === 'Backspace') {
-      e.preventDefault();
-      if (b.value) b.value = ''; else if (i) { boxes[i - 1].value = ''; focus(i - 1); }
-      sync(); clearState();
-    } else if (e.key === 'ArrowLeft') { e.preventDefault(); focus(i - 1); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); focus(i + 1); }
-    else if (e.key === 'Enter') { e.preventDefault(); if (value().length === N) submit(); }
-  });
-  b.addEventListener('paste', e => {
-    e.preventDefault();
-    fill(i, (e.clipboardData.getData('text') || '').replace(/\D/g, ''));
-  });
-  b.addEventListener('focus', () => b.select());
+input.addEventListener('input', () => {
+  const clean = input.value.replace(/\D/g, '').slice(0, N);
+  if (clean !== input.value) input.value = clean;
+  clearState();
+  render();
+  if (clean.length === N) submit();
 });
+input.addEventListener('focus', () => field.classList.add('focus'));
+input.addEventListener('blur', () => field.classList.remove('focus'));
+// The overlay input covers the boxes, so any tap/click lands in it; keep the caret at the end.
+input.addEventListener('click', () => input.setSelectionRange(input.value.length, input.value.length));
+f.addEventListener('submit', e => { e.preventDefault(); submit(); });
 
 function clearState() { pin.classList.remove('bad', 'ok'); msg.className = 'msg'; msg.textContent = ''; }
 
 let busy = false;
 async function submit() {
   if (busy) return;
+  if (input.value.length !== N) {
+    msg.className = 'msg err';
+    msg.textContent = `Enter all ${N} digits (${input.value.length}/${N})`;
+    input.focus();
+    return;
+  }
   busy = true; clearState();
-  boxes.forEach(b => b.disabled = true);
+  input.disabled = go.disabled = true;
   msg.textContent = 'Checking…';
   try {
-    const r = await fetch('/auth', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pin: value() }) });
+    const r = await fetch('/auth', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pin: input.value }),
+    });
     if (r.ok) {
       pin.classList.add('ok'); msg.className = 'msg ok'; msg.textContent = 'Unlocked';
-      // Same URL (hash included): the server now serves the app instead of this page.
+      // Same URL (hash included): the gate now serves the app instead of this page.
       setTimeout(() => location.reload(), 250);
       return;
     }
     const body = await r.json().catch(() => ({}));
-    fail(body.error || (r.status === 429 ? 'Too many attempts. Try again later.' : 'Wrong PIN'));
-  } catch {
-    fail('Network error');
+    fail(body.error || `Error ${r.status}`);
+  } catch (e) {
+    fail('Network error: ' + (e && e.message || e));
   }
 }
 
 function fail(text) {
   busy = false;
-  boxes.forEach(b => { b.disabled = false; b.value = ''; });
-  sync();
+  input.disabled = go.disabled = false;
+  input.value = '';
+  render();
   void pin.offsetWidth; // restart the shake animation
   pin.classList.add('bad');
   msg.className = 'msg err'; msg.textContent = text;
-  focus(0);
+  input.focus();
 }
 
-document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); if (value().length === N) submit(); });
-focus(0);
+render();
+input.focus();
 </script>
 </body>
 </html>

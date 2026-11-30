@@ -192,7 +192,20 @@ impl Gate {
             return self.auth(sock, peer.ip(), head).await;
         }
         if self.authed(&head) {
-            let mut up = TcpStream::connect(&self.upstream).await?;
+            let mut up = match TcpStream::connect(&self.upstream).await {
+                Ok(up) => up,
+                Err(e) => {
+                    let body = format!("Gondon is not reachable behind the gate ({e}).");
+                    return respond(
+                        &mut sock,
+                        "502 Bad Gateway",
+                        "text/plain; charset=utf-8",
+                        &[],
+                        body.as_bytes(),
+                    )
+                    .await;
+                }
+            };
             up.write_all(&raw).await?;
             tokio::io::copy_bidirectional(&mut sock, &mut up).await?;
             return Ok(());
