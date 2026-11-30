@@ -1,7 +1,7 @@
 // Tool framework: trait, registry with permission-filtered spec caching, argument checking.
 
 mod agents;
-mod fs;
+pub(crate) mod fs;
 mod memory;
 mod shell;
 mod web;
