@@ -48,6 +48,8 @@ pub struct Runtime {
     pub mail_latency: Histogram,
     pub mails: AtomicU64,
     pub recovery_ms: AtomicU64,
+    /// Set once a graceful restart begins; the GUI shows progress from it.
+    pub restarting: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -109,6 +111,7 @@ impl Runtime {
             mail_latency: Histogram::default(),
             mails: AtomicU64::new(0),
             recovery_ms: AtomicU64::new(0),
+            restarting: false.into(),
             cfg,
         });
         rt.recover()?;
@@ -474,6 +477,8 @@ impl Runtime {
             history: None,
             queued: false,
             sleep_gen: 0,
+            wake_at: None,
+            pending_mail: vec![],
         };
         let a = Arc::new(Agent {
             id: ORCHESTRATOR,
@@ -676,6 +681,8 @@ impl Runtime {
             history: None,
             queued: false,
             sleep_gen: 0,
+            wake_at: None,
+            pending_mail: vec![],
         };
         let a = Arc::new(Agent {
             id,
@@ -735,6 +742,7 @@ impl Runtime {
             st.queued = false;
             // Any wake voids a pending wait() timer; the agent can call wait again.
             st.sleep_gen += 1;
+            st.wake_at = None;
             if st.status.terminal() || st.status == Status::Blocked {
                 return;
             }
@@ -973,30 +981,35 @@ impl Runtime {
     /// Parks the agent for `d`. Mail still wakes it early (normal rules); otherwise a timer wakes it with a
     /// status report of its subtree. A generation counter voids timers from earlier sleeps.
     fn sleep_for(self: &Arc<Self>, a: &Arc<Agent>, hist: Vec<Message>, d: Duration) {
+        let deadline = now_ms() + d.as_millis() as i64;
         let generation = {
             let mut st = a.state.lock();
             st.sleep_gen += 1;
+            st.wake_at = Some(deadline);
             st.sleep_gen
         };
+        // `sleep` persists the state, wake_at included, so a restart can re-arm this timer.
         self.sleep(
             a,
             hist,
             &format!("monitoring; next check in {}s", d.as_secs()),
         );
+        self.arm_timer(a, generation, deadline);
+    }
+
+    /// Delivers a timer-elapsed status report at `deadline` (unix ms) unless the agent woke since.
+    fn arm_timer(self: &Arc<Self>, a: &Arc<Agent>, generation: u64, deadline: i64) {
         let (rt, a) = (self.clone(), a.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(d).await;
+            tokio::time::sleep(Duration::from_millis((deadline - now_ms()).max(0) as u64)).await;
             {
-                let st = a.state.lock();
+                let mut st = a.state.lock();
                 if st.sleep_gen != generation || st.status != Status::Waiting {
                     return;
                 }
+                st.wake_at = None;
             }
-            let body = format!(
-                "Timer elapsed ({}s). {}",
-                d.as_secs(),
-                rt.subtree_report(&a)
-            );
+            let body = format!("Timer elapsed. {}", rt.subtree_report(&a));
             let mail = Arc::new(Mail {
                 id: rt.channels.next_mail_id(),
                 from: None,
@@ -1008,6 +1021,75 @@ impl Runtime {
             });
             rt.deliver(&a, mail);
         });
+    }
+
+    /// Saves every unread mailbox into agent state so startup recovery can restore it (wait() deadlines are
+    /// already persisted). Call with the scheduler paused. Returns the number of saved messages.
+    pub(crate) fn save_for_restart(&self) -> usize {
+        let mut saved = 0;
+        for a in self.registry.agents.iter() {
+            let mail: Vec<Mail> = a.mailbox.lock().iter().map(|m| (**m).clone()).collect();
+            if !mail.is_empty() {
+                saved += mail.len();
+                a.state.lock().pending_mail = mail;
+                self.persist(&a);
+            }
+        }
+        saved
+    }
+
+    /// Graceful restart: stop dispatching, let running turns finish (up to `drain`), save every unread
+    /// mailbox into agent state, flush SQLite, then re-exec the binary (picking up a rebuilt binary and
+    /// edited config). Startup recovery restores mailboxes and `wait` timers, so the run resumes as it was.
+    /// Returns false if a restart is already in progress.
+    pub fn restart(self: &Arc<Self>, drain: Duration) -> bool {
+        if self.restarting.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.sched.pause();
+        let rt = self.clone();
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let executing = || rt.sched.executing.load(Ordering::Relaxed);
+            tracing::info!(executing = executing(), "restart: draining running turns");
+            rt.events.emit(
+                "restart",
+                None,
+                json!({"phase": "draining", "executing": executing()}),
+            );
+            while executing() > 0 && t0.elapsed() < drain {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let abandoned = executing();
+            let saved = rt.save_for_restart();
+            let store = rt.store.clone();
+            let _ = tokio::task::spawn_blocking(move || store.flush()).await;
+            tracing::info!(
+                abandoned,
+                saved_mail = saved,
+                "restart: state saved; re-executing"
+            );
+            rt.events.emit(
+                "restart",
+                None,
+                json!({"phase": "exec", "abandoned_turns": abandoned, "saved_mail": saved}),
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await; // let the event reach clients
+            let err = crate::util::reexec();
+            // Only reached if exec failed: carry on serving rather than leave a dead process.
+            tracing::error!("restart failed, resuming in place: {err}");
+            for a in rt.registry.agents.iter() {
+                a.state.lock().pending_mail.clear();
+            }
+            rt.restarting.store(false, Ordering::SeqCst);
+            rt.sched.resume();
+            rt.events.emit(
+                "restart",
+                None,
+                json!({"phase": "failed", "error": err.to_string()}),
+            );
+        });
+        true
     }
 
     /// Compact status of the agent's descendants (depth-first, capped) for monitoring check-ins.
@@ -1546,6 +1628,34 @@ impl Runtime {
                 self.enqueue(&a);
             }
         }
+        // Graceful restart left unread mail and wait() deadlines in agent state: put them back.
+        let mut restored = 0;
+        for a in self.registry.agents.iter() {
+            let a = a.clone();
+            let (mail, wake_at, generation) = {
+                let mut st = a.state.lock();
+                (
+                    std::mem::take(&mut st.pending_mail),
+                    st.wake_at,
+                    st.sleep_gen,
+                )
+            };
+            if !mail.is_empty() {
+                restored += mail.len();
+                for m in mail {
+                    self.deliver(&a, Arc::new(m));
+                }
+                self.persist(&a);
+            }
+            if let Some(at) = wake_at
+                && a.state.lock().status == Status::Waiting
+            {
+                self.arm_timer(&a, generation, at);
+            }
+        }
+        if restored > 0 {
+            tracing::info!(restored, "restored unread mail after restart");
+        }
         // Results that were in mailboxes at crash time are lost from RAM but persisted as mail; a parent
         // whose children all finished while it slept gets a nudge so it can collect via agent_info.
         for a in self.registry.agents.iter() {
@@ -1554,6 +1664,7 @@ impl Runtime {
             if st == Status::Waiting
                 && !resume.contains(&a.id)
                 && a.id != ORCHESTRATOR
+                && a.mailbox.lock().is_empty()
                 && self.live_children(&a) == 0
                 && !a.state.lock().children.is_empty()
             {

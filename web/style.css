@@ -31,6 +31,20 @@ main { flex: 1; min-height: 0; position: relative; }
 .split > .right { flex: 1; }
 .split > .side { width: 420px; flex: none; border-left: 1px solid var(--bd); }
 
+.restart-bar { display: flex; align-items: center; gap: 12px; padding: 8px 8px 0; flex: none; }
+button.fat { padding: 10px 22px; font-size: 14px; font-weight: 700; letter-spacing: .6px; border-radius: 6px;
+  background: #1f6feb; border-color: #2f81f7; color: #fff; }
+button.fat:hover { background: #2f81f7; }
+.overlay { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
+  background: rgba(1, 4, 9, .72); backdrop-filter: blur(2px); }
+.overlay-card { min-width: 320px; padding: 26px 30px; text-align: center; background: var(--bg2); border: 1px solid var(--bd);
+  border-radius: 10px; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
+.overlay-title { font-size: 16px; font-weight: 700; color: var(--acc); }
+.overlay-phase { margin: 10px 0 14px; font-size: 14px; }
+.spinner { width: 28px; height: 28px; margin: 0 auto 12px; border: 3px solid var(--bd); border-top-color: var(--acc);
+  border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 8px; padding: 8px; flex: none; }
 .card { background: var(--bg2); border: 1px solid var(--bd); border-radius: 4px; padding: 8px; }
 h3 { margin: 0; font-size: 11px; font-weight: 600; text-transform: uppercase; color: var(--dim); letter-spacing: .5px; }

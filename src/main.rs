@@ -70,7 +70,7 @@ async fn serve(args: &[String]) -> anyhow::Result<()> {
     let rt = runtime::Runtime::open(cfg, None).await?;
     rt.start();
     api::start_stats(rt.clone());
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = bind_with_retry(&bind).await?;
     tracing::info!("Gondon listening on http://{bind}");
     let store = rt.store.clone();
     axum::serve(listener, api::router(rt))
@@ -80,4 +80,19 @@ async fn serve(args: &[String]) -> anyhow::Result<()> {
         .await?;
     store.flush();
     Ok(())
+}
+
+/// Binds, retrying briefly while the port is still held: after a restart on Windows the predecessor
+/// process may still be exiting.
+async fn bind_with_retry(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let mut tries = 0;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 40 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            r => return r,
+        }
+    }
 }

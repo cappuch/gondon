@@ -121,6 +121,12 @@ pub struct AgentState {
     /// Bumped on each timed sleep; a timer fires only if its generation is still current.
     #[serde(skip)]
     pub sleep_gen: u64,
+    /// Pending `wait()` deadline (unix ms). Persisted so a restart re-arms the timer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at: Option<i64>,
+    /// Unread mail captured by a graceful restart; moved back into the mailbox on load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_mail: Vec<crate::irc::Mail>,
 }
 
 pub struct Agent {

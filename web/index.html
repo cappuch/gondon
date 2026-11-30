@@ -22,6 +22,10 @@
 </header>
 <main>
   <section id="p-dash" class="pane">
+    <div class="restart-bar">
+      <button id="restart-btn" class="fat" title="Finish running turns, save state, restart the process (picks up a rebuilt binary and gondon.toml), and resume every agent where it was">RESTART &amp; RESUME</button>
+      <span class="dim">Drains running turns, saves everything, restarts with the current binary and gondon.toml, then resumes every agent where it left off.</span>
+    </div>
     <div class="cards">
       <div class="card"><h3>Agents</h3><div id="d-agents"></div></div>
       <div class="card"><h3>Goals</h3><div id="d-goals"></div></div>
@@ -139,6 +143,14 @@
     </div>
   </section>
 </main>
+<div id="restart-overlay" class="overlay" hidden>
+  <div class="overlay-card">
+    <div class="overlay-title">Restarting Gondon</div>
+    <div id="restart-phase" class="overlay-phase">Draining running turns…</div>
+    <div class="spinner"></div>
+    <div id="restart-detail" class="dim"></div>
+  </div>
+</div>
 <div id="toast"></div>
 <script src="/app.js"></script>
 </body>

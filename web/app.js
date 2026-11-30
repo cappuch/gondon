@@ -1104,6 +1104,46 @@
   loaders.comms = () => { loadChans(); loadMsgs(false); };
   onShow.comms = () => { renderChans(); renderMsgs(); };
 
+  // ───────────────────────── restart & resume ─────────────────────────
+  // The server drains running turns, saves state, re-execs, and resumes agents; this watches /api/stats
+  // through the gap and reloads once a fresh process answers.
+  const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+  function restartPhase(title, detail = '') {
+    $('#restart-phase').textContent = title;
+    $('#restart-detail').textContent = detail;
+  }
+  async function restartAndResume() {
+    const running = ((stats || {}).scheduler || {}).executing ?? 0;
+    if (!confirm(`Restart Gondon and resume every agent?\n\n${running} running turn(s) get up to 2 minutes to finish first; anything still running after that resumes on the new process.`)) return;
+    try { await post('/api/restart', { drain_s: 120 }); } catch (e) { fail(e); return; }
+    $('#restart-overlay').hidden = false;
+    const t0 = Date.now();
+    let sawDown = false;
+    for (;;) {
+      await sleepMs(1000);
+      const secs = Math.round((Date.now() - t0) / 1000);
+      let s = null;
+      try { s = await api('/api/stats'); } catch { sawDown = true; }
+      if (s && s.restarting) {
+        restartPhase('Draining running turns…', `${(s.scheduler || {}).executing ?? 0} still running · ${secs}s`);
+      } else if (!s) {
+        restartPhase('Restarting process…', `${secs}s`);
+      } else if (sawDown || s.uptime_s * 1000 < Date.now() - t0) {
+        restartPhase('Resumed', `${(s.agents || {}).total ?? 0} agents back · reloading`);
+        await sleepMs(600);
+        location.reload();
+        return;
+      } else {
+        // Still the old process and no longer restarting: the re-exec failed and it carried on in place.
+        $('#restart-overlay').hidden = true;
+        fail(new Error('Restart failed; the server kept running. Check its log.'));
+        return;
+      }
+      if (secs > 900) { restartPhase('This is taking too long', 'Check the server log, then reload this page.'); return; }
+    }
+  }
+  $('#restart-btn').addEventListener('click', restartAndResume);
+
   // ───────────────────────── boot ─────────────────────────
   setInterval(() => {
     for (const e of $$('.pane.on time[data-ts]')) { const ts = +e.dataset.ts; if (ts) e.textContent = rel(ts); }

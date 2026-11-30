@@ -83,6 +83,7 @@ pub fn router(rt: Arc<Runtime>) -> Router {
             get(|State(rt): S| async move { limits_json(&rt) }).post(set_limits),
         )
         .route("/api/approvals", get(approvals))
+        .route("/api/restart", post(restart))
         .route("/api/approvals/{id}", post(resolve_approval))
         .route("/api/events", get(events))
         .route("/ws", get(ws))
@@ -156,7 +157,29 @@ pub fn stats(rt: &Runtime) -> Value {
         "db": {"writes": rt.store.writes.load(Ordering::Relaxed)},
         "pending_approvals": rt.approvals.len(),
         "uptime_s": rt.started.elapsed().as_secs(),
+        "restarting": rt.restarting.load(Ordering::Relaxed),
     })
+}
+
+#[derive(Deserialize, Default)]
+struct RestartReq {
+    /// Max seconds to wait for running turns before restarting anyway (they resume after restart).
+    drain_s: Option<u64>,
+}
+
+async fn restart(State(rt): S, body: Option<Json<RestartReq>>) -> R {
+    let drain = body
+        .map(|b| b.0)
+        .unwrap_or_default()
+        .drain_s
+        .unwrap_or(120)
+        .min(3600);
+    if !rt.restart(Duration::from_secs(drain)) {
+        return Err((StatusCode::CONFLICT, "restart already in progress".into()));
+    }
+    Ok(Json(
+        json!({"ok": true, "drain_s": drain, "executing": rt.sched.executing.load(Ordering::Relaxed)}),
+    ))
 }
 
 /// Emits a `stats` event every second.

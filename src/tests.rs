@@ -520,6 +520,57 @@ async fn wait_timer_wakes_with_subtree_report() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn graceful_restart_restores_unread_mail_and_wait_timers() {
+    let dir = test_dir("graceful-restart");
+    let cfg = config(&dir);
+    // Phase 1: a worker calls wait(2), then gets a progress message, which never wakes anyone, so it stays
+    // unread in RAM. A graceful restart must keep both the timer and the unread mail.
+    let id = {
+        let fake = Fake::workers(0, |_| tools(vec![("wait", json!({"seconds": 2}))]));
+        let rt = start(cfg.clone(), fake.clone()).await;
+        let a = rt.spawn(&orch(&rt), vec![spec("monitor")]).unwrap();
+        let id = a[0]["agent_id"].as_u64().unwrap() as AgentId;
+        until(&rt, "worker sleeping on wait()", || {
+            fake.calls(id) == 1 && status(&rt, id) == Status::Waiting
+        })
+        .await;
+        rt.send(
+            None,
+            &format!("agent:{id}"),
+            MailKind::Progress,
+            "unread-marker".into(),
+            None,
+        )
+        .unwrap();
+        rt.sched.pause();
+        assert_eq!(rt.save_for_restart(), 1, "the unread mail is saved");
+        rt.store.flush();
+        id
+    };
+    // Phase 2: a fresh process on the same database.
+    let seen = Arc::new(Mutex::new(String::new()));
+    let s2 = seen.clone();
+    let fake = Fake::workers(0, move |c| {
+        *s2.lock() = last_user(c.msgs);
+        complete("resumed")
+    });
+    let rt = start(cfg, fake).await;
+    until(&rt, "timer fires after restart", || {
+        status(&rt, id) == Status::Completed
+    })
+    .await;
+    let woke_with = seen.lock().clone();
+    assert!(
+        woke_with.contains("Timer elapsed"),
+        "wait() timer re-armed: {woke_with}"
+    );
+    assert!(
+        woke_with.contains("unread-marker"),
+        "unread mail restored: {woke_with}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn early_wake_voids_pending_timer() {
     let fake = Fake::new(0, |c| match c.n {
         0 => tools(vec![("wait", json!({"seconds": 2}))]),

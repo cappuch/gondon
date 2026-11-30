@@ -123,6 +123,9 @@ pub struct Scheduler {
     permits: Arc<Semaphore>,
     max_active: AtomicUsize,
     pub executing: AtomicUsize,
+    /// While set, queued agents stay queued (graceful restart drains running turns first).
+    paused: std::sync::atomic::AtomicBool,
+    resumed: Notify,
     pub turns: AtomicU64,
     pub dispatch_latency: Histogram,
 }
@@ -135,6 +138,8 @@ impl Scheduler {
             permits: Arc::new(Semaphore::new(max_active.max(1))),
             max_active: AtomicUsize::new(max_active.max(1)),
             executing: AtomicUsize::new(0),
+            paused: false.into(),
+            resumed: Notify::new(),
             turns: AtomicU64::new(0),
             dispatch_latency: Histogram::default(),
         })
@@ -169,6 +174,16 @@ impl Scheduler {
         }
     }
 
+    /// Stops dispatching new turns; running turns finish normally.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.resumed.notify_waiters();
+    }
+
     /// Dispatch loop: one permit per running turn; idle agents hold nothing.
     pub async fn run<F, Fut>(self: Arc<Self>, step: F)
     where
@@ -183,6 +198,13 @@ impl Scheduler {
                 .acquire_owned()
                 .await
                 .expect("scheduler semaphore closed");
+            loop {
+                let resumed = self.resumed.notified();
+                if !self.paused.load(Ordering::SeqCst) {
+                    break;
+                }
+                resumed.await;
+            }
             let (id, t) = loop {
                 let notified = self.notify.notified();
                 if let Some(x) = self.queue.lock().pop() {
