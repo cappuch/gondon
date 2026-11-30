@@ -1,4 +1,4 @@
-// Shell execution: workspace-confined cwd, scrubbed env, OS sandbox when available, timeout/cancel kill the process group.
+// Shell execution: workspace-confined cwd, scrubbed env, OS sandbox when available, timeout/cancel kill the process tree.
 
 use super::{FnTool, ToolCtx, ToolOut, tool};
 use crate::agent::perm;
@@ -12,7 +12,7 @@ use tokio::process::Command;
 pub fn tools() -> Vec<FnTool> {
     let mut t = tool(
         "shell",
-        "Run a shell command (sh -c) in the workspace. Returns exit code, stdout, stderr, duration. Writes outside the workspace and (by default) network are blocked by the sandbox.",
+        "Run a shell command in the workspace: `sh -c` on macOS/Linux; on Windows Git-for-Windows `sh` if installed, else PowerShell (the `shell` field of the result says which). Returns exit code, stdout, stderr, duration. On macOS/Linux writes outside the workspace and (by default) network are blocked by the sandbox.",
         json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"workspace-relative"},"timeout_s":{"type":"integer"}},"required":["command"]}),
         perm::SHELL,
         false,
@@ -41,59 +41,151 @@ async fn read_capped<R: AsyncRead + Unpin>(mut r: R) -> (Vec<u8>, usize) {
     (out, total)
 }
 
-fn command(ws: &Path, cwd: &Path, cmd: &str, sandbox: bool, network: bool) -> Command {
-    if sandbox && cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
-        let ws = ws.display();
-        let net = if network { "" } else { "(deny network*)" };
-        let profile = format!(
-            "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"{ws}\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/dev\")){net}"
-        );
-        let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p")
-            .arg(profile)
-            .arg("/bin/sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(cwd);
-        return c;
-    }
-    if sandbox
-        && cfg!(target_os = "linux")
-        && let Ok(bwrap) = which("bwrap")
+/// Builds the command and names the sandbox applied ("sandbox-exec", "bwrap" or "none") and the shell used.
+fn command(
+    ws: &Path,
+    cwd: &Path,
+    cmd: &str,
+    sandbox: bool,
+    network: bool,
+) -> (Command, &'static str, &'static str) {
+    #[cfg(unix)]
     {
-        let mut c = Command::new(bwrap);
-        c.args([
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-            "--die-with-parent",
-        ]);
-        c.arg("--bind").arg(ws).arg(ws);
-        if !network {
-            c.arg("--unshare-net");
+        if sandbox && cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
+            let ws = ws.display();
+            let net = if network { "" } else { "(deny network*)" };
+            let profile = format!(
+                "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"{ws}\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/dev\")){net}"
+            );
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p")
+                .arg(profile)
+                .arg("/bin/sh")
+                .arg("-c")
+                .arg(cmd)
+                .current_dir(cwd);
+            return (c, "sandbox-exec", "sh");
         }
-        c.arg("--chdir").arg(cwd).args(["/bin/sh", "-c", cmd]);
-        return c;
+        if sandbox
+            && cfg!(target_os = "linux")
+            && let Some(bwrap) = which("bwrap")
+        {
+            let mut c = Command::new(bwrap);
+            c.args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--die-with-parent",
+            ]);
+            c.arg("--bind").arg(ws).arg(ws);
+            if !network {
+                c.arg("--unshare-net");
+            }
+            c.arg("--chdir").arg(cwd).args(["/bin/sh", "-c", cmd]);
+            return (c, "bwrap", "sh");
+        }
+        let _ = (ws, network);
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(cmd).current_dir(cwd);
+        (c, "none", "sh")
     }
-    let mut c = Command::new("/bin/sh");
-    c.arg("-c").arg(cmd).current_dir(cwd);
-    c
+    #[cfg(windows)]
+    {
+        // No OS sandbox on Windows: confinement is cwd + scrubbed env + timeouts, and the `shell` policy gate.
+        let _ = (ws, sandbox, network);
+        let (mut c, shell) = match which("sh.exe") {
+            Some(sh) => {
+                let mut c = Command::new(sh);
+                c.arg("-c").arg(cmd);
+                (c, "sh")
+            }
+            None => {
+                let mut c = Command::new("powershell.exe");
+                c.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    cmd,
+                ]);
+                (c, "powershell")
+            }
+        };
+        c.current_dir(cwd);
+        (c, "none", shell)
+    }
 }
 
-fn which(bin: &str) -> Result<std::path::PathBuf, ()> {
-    std::env::var_os("PATH")
-        .and_then(|p| {
-            std::env::split_paths(&p)
-                .map(|d| d.join(bin))
-                .find(|f| f.exists())
-        })
-        .ok_or(())
+fn which(bin: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join(bin))
+            .find(|f| f.is_file())
+    })
+}
+
+/// Environment passed to commands: only what shells and toolchains need, with HOME pointed at the workspace.
+fn scrub_env(c: &mut Command, ws: &Path, agent: u32) {
+    c.env_clear();
+    #[cfg(windows)]
+    const KEEP: &[&str] = &[
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "ComSpec",
+        "TEMP",
+        "TMP",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "CommonProgramFiles",
+    ];
+    #[cfg(unix)]
+    const KEEP: &[&str] = &["PATH"];
+    for k in KEEP {
+        if let Some(v) = std::env::var_os(k) {
+            c.env(k, v);
+        }
+    }
+    if std::env::var_os("PATH").is_none() {
+        c.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    c.env("HOME", ws)
+        .env("USERPROFILE", ws)
+        .env("TERM", "dumb")
+        .env("GONDON_AGENT", agent.to_string());
+    #[cfg(unix)]
+    c.env("TMPDIR", std::env::temp_dir())
+        .env("LANG", "C.UTF-8")
+        .process_group(0);
+    #[cfg(windows)]
+    c.creation_flags(0x0000_0200 | 0x0800_0000); // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+}
+
+/// Kills the command and everything it started.
+async fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    // Negative pid: the whole process group (the child leads its own group).
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .output()
+        .await;
 }
 
 async fn shell(c: ToolCtx, a: Value) -> ToolOut {
@@ -110,23 +202,14 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
             .unwrap_or(cfg.shell_timeout_s)
             .clamp(1, 3600),
     );
-    let mut command = command(&ws, &cwd, cmd, cfg.shell_sandbox, cfg.shell_network);
+    let (mut command, sandbox, shell_name) =
+        command(&ws, &cwd, cmd, cfg.shell_sandbox, cfg.shell_network);
+    scrub_env(&mut command, &ws, c.agent.id);
     command
-        .env_clear()
-        .env(
-            "PATH",
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
-        )
-        .env("HOME", &ws)
-        .env("TMPDIR", std::env::temp_dir())
-        .env("LANG", "C.UTF-8")
-        .env("TERM", "dumb")
-        .env("GONDON_AGENT", c.agent.id.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
     let t0 = Instant::now();
     let mut child = match command.spawn() {
         Ok(ch) => ch,
@@ -143,8 +226,7 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
     };
     if status.is_none() {
         if let Some(pid) = pid {
-            // Negative pid: whole process group, so grandchildren die too.
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            kill_tree(pid).await;
         }
         let _ = child.wait().await;
     }
@@ -164,6 +246,8 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
         "duration_ms": t0.elapsed().as_millis() as u64,
         "stdout": fmt(so, so_n),
         "stderr": fmt(se, se_n),
+        "shell": shell_name,
+        "sandbox": sandbox,
     });
     let failed = status.is_none_or(|s| !s.success());
     ToolOut {

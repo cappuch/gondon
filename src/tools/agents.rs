@@ -44,7 +44,7 @@ pub fn tools() -> Vec<FnTool> {
         ),
     ];
     for t in &mut orch[2..] {
-        t.orchestrator_only = true;
+        t.roles = super::Roles::Orchestrator;
     }
     let mut v = vec![
         tool(
@@ -125,6 +125,14 @@ pub fn tools() -> Vec<FnTool> {
             |_, a| Box::pin(async move { complete(a) }),
         ),
         tool(
+            "wait",
+            "End your turn and sleep for `seconds` (1-3600) to monitor running work. You wake early on DMs, help requests, steering, or when all your children have reported; otherwise the timer wakes you with a status report of your whole subtree. Use instead of polling.",
+            json!({"type":"object","properties":{"seconds":{"type":"integer","minimum":1,"maximum":3600},"reason":{"type":"string"}},"required":["seconds"]}),
+            BASIC,
+            true,
+            |c, a| Box::pin(wait(c, a)),
+        ),
+        tool(
             "fail_task",
             "Give up on your goal with a reason (parent is notified).",
             json!({"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}),
@@ -142,6 +150,14 @@ pub fn tools() -> Vec<FnTool> {
             },
         ),
     ];
+    for t in &mut v {
+        if matches!(
+            t.spec.name,
+            "complete_task" | "fail_task" | "report_progress"
+        ) {
+            t.roles = super::Roles::Subagent;
+        }
+    }
     v.extend(orch);
     v
 }
@@ -417,4 +433,13 @@ async fn update_goal(c: ToolCtx, a: Value) -> ToolOut {
         );
     }
     ToolOut::json(serde_json::to_value(g).unwrap_or_default())
+}
+
+async fn wait(c: ToolCtx, a: Value) -> ToolOut {
+    let secs = a["seconds"].as_u64().unwrap_or(60).clamp(1, 3600);
+    ToolOut {
+        text: format!("sleeping up to {secs}s. {}", c.rt.subtree_report(&c.agent)),
+        is_error: false,
+        finish: Some(super::Finish::Sleep(std::time::Duration::from_secs(secs))),
+    }
 }

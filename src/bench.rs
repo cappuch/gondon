@@ -10,11 +10,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// Process CPU time (user + system) in seconds, portable via sysinfo.
 fn cpu_seconds() -> f64 {
-    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
-    let tv = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
-    tv(u.ru_utime) + tv(u.ru_stime)
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    let mut s = sysinfo::System::new();
+    s.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cpu(),
+    );
+    s.process(pid)
+        .map(|p| p.accumulated_cpu_time() as f64 / 1000.0)
+        .unwrap_or(0.0)
 }
 
 fn mb(b: u64) -> f64 {

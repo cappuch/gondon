@@ -61,7 +61,7 @@ pub fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
             return Err(format!("bad path {p}"));
         }
     }
-    let mut out = existing.canonicalize().map_err(|e| format!("{p}: {e}"))?;
+    let mut out = dunce::canonicalize(&existing).map_err(|e| format!("{p}: {e}"))?;
     for c in tail.into_iter().rev() {
         match Path::new(&c).components().next() {
             Some(Component::Normal(_)) => out.push(c),
@@ -186,8 +186,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("gondon-fs-{}", std::process::id()));
         let root = tmp.join("ws");
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        let root = root.canonicalize().unwrap();
-        std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
         assert!(
             resolve(&root, "sub/new/file.txt")
                 .unwrap()
@@ -195,11 +194,20 @@ mod tests {
         );
         assert!(resolve(&root, "../outside.txt").is_err());
         assert!(resolve(&root, "sub/../../outside.txt").is_err());
-        assert!(resolve(&root, "/etc/passwd").is_err());
+        let outside = tmp.join("outside.txt");
         assert!(
-            resolve(&root, "link/passwd").is_err(),
-            "symlink out of the workspace must be rejected"
+            resolve(&root, outside.to_str().unwrap()).is_err(),
+            "absolute path outside the workspace"
         );
+        // Symlink creation needs admin rights on Windows; the check itself is platform-independent.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+            assert!(
+                resolve(&root, "link/passwd").is_err(),
+                "symlink out of the workspace must be rejected"
+            );
+        }
         assert!(
             resolve(&root, "nope/../../x").is_err(),
             "`..` in the non-existent tail must be rejected"

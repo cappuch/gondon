@@ -44,6 +44,17 @@ Command-line options:
 | `gondon bench [--agents 10,100,250,500,1000] [--latency-ms 200] [--max-active 256]` | Benchmark framework overhead with the scripted model |
 | `gondon example-config` | Print an annotated example config |
 
+### Platforms
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| Builds and runs | yes | yes | yes (native `.exe`; or WSL2) |
+| `shell` runs | `sh -c` | `sh -c` | Git-for-Windows `sh` if on `PATH`, else PowerShell (reported in the result's `shell` field) |
+| `shell` OS sandbox | `sandbox-exec` | `bwrap` if installed | none: cwd, scrubbed env, timeouts and the `allow`/`ask`/`deny` policy only. Keep `shell_subagent = "ask"` or use WSL2 for isolation |
+| Kill on timeout/cancel | whole descendant tree | whole descendant tree | `taskkill /T` (process tree) |
+
+Cross-compile a Windows binary from macOS or Linux with `rustup target add x86_64-pc-windows-gnu` and mingw-w64, then `cargo build --release --target x86_64-pc-windows-gnu`. CI runs the full test suite on all three platforms (`.github/workflows/ci.yml`).
+
 ### Minimal config (any OpenAI-compatible gateway)
 
 ```toml
@@ -108,7 +119,8 @@ These keep model calls bounded:
 - DMs, help requests, steering, and channel posts wake a sleeping agent.
 - Progress reports never wake anyone.
 - A parent sleeping on children wakes **once**, when the last child reports. If more than 20 results arrive together, they are condensed into one summary list.
-- Mailboxes are bounded (`mailbox_capacity`). Peer mail is rejected when a mailbox is full, and the sender gets the rejection. Results and steering are never dropped.
+- Mailboxes are bounded (`mailbox_capacity`). Peer mail is rejected when a mailbox is full, and the sender gets the rejection. Results, steering and system mail are never dropped.
+- `wait(seconds)` lets any agent supervise actively. It ends the turn and sleeps; the agent wakes early under the rules above, or when the timer fires with a status report of its whole subtree (status, progress, turns and activity of every descendant). Any earlier wake cancels the pending timer, so it never costs an extra model call.
 
 ### Goals
 Every spawned agent owns a goal in a recursive tree. Each goal has completion criteria, priority, progress, an optional deadline, and dependencies.
@@ -144,9 +156,10 @@ Tools are exposed according to permission bits. Children can only narrow their p
 | `spawn_agents` | Batch spawn with objective, criteria, complexity tier or model, priority, `depends_on`, deadline, channels, permissions |
 | `list_agents`, `agent_info` | Discovery and inspection. Ancestors can read a descendant's recent conversation |
 | `send_message`, `join_channel`, `leave_channel`, `list_channels` | IRC bus |
-| `report_progress`, `complete_task`, `fail_task` | Goal lifecycle; results are structured JSON |
+| `report_progress`, `complete_task`, `fail_task` | Goal lifecycle, subagents only (the orchestrator has no goal and can never end itself); results are structured JSON |
+| `wait` | Timed sleep for supervision; wakes with a subtree status report (see Waking rules) |
 | `memory_publish`, `memory_search`, `memory_get`, `memory_review` | Shared knowledge |
-| `shell` | `sh -c` in the workspace with a scrubbed env, timeout, and process-group kill on timeout or cancel. Output is capped. **Sandboxed**: macOS uses `sandbox-exec` (writes only to the workspace and tmp; network off unless `shell_network`), Linux uses `bwrap` if installed |
+| `shell` | Runs in the workspace with a scrubbed env and a timeout; on timeout or cancel the whole process tree is killed, including descendants that moved to their own process group (`timeout`, `setsid`). Output is capped. **Sandboxed** on macOS (`sandbox-exec`: writes only to the workspace and tmp, network off unless `shell_network`) and on Linux (`bwrap` if installed). See Platforms for Windows |
 | `read_file`, `write_file`, `list_dir`, `delete_file` | Confined to the workspace; symlinks and `..` escapes are rejected |
 | `web_search` | DuckDuckGo HTML endpoint. Gives titles, unwrapped URLs, and snippets. Globally rate-limited |
 | `fetch_url` | Readable-text extraction (main/article, drops nav/scripts) plus links. SSRF guard: private, loopback, link-local and CGNAT addresses are blocked, DNS is pinned to the vetted address, every redirect is re-checked, and size is capped |
@@ -173,6 +186,7 @@ Two providers are implemented, both streaming with tool calls:
 ### Persistence and recovery
 Everything is stored in `data_dir/gondon.db`: agents, conversations, goals, mail, knowledge with embeddings, tool runs, memory events, and chat.
 - **Writes:** one writer thread batches up to 2,048 operations per transaction. The queue is bounded, so writers apply backpressure.
+- **Reads are read-your-writes:** every async read first waits for writes queued before it to commit, so an agent that wakes right after its history was evicted, or a search right after a publish, always sees the latest data.
 - **Restart:**
   1. The registry, goals, and channels are rebuilt.
   2. Agents that were mid-turn are re-queued.
@@ -261,7 +275,21 @@ web/             GUI (index.html, app.js, style.css)
 ## Development
 
 ```sh
-cargo test             # unit tests: workspace path confinement, SSRF ranges, DDG parsing, HTML extraction, goal DAG
-cargo clippy
+cargo test --release   # unit + runtime integration tests
+cargo clippy --release --all-targets -- -D warnings
 ./target/release/gondon bench --agents 100
 ```
+
+The integration tests in `src/tests.rs` drive the real runtime (scheduler, mailboxes, goals, tools, SQLite) with a scriptable fake model. They cover:
+- a parent waking once for all its children's results;
+- dependency hand-off, and failure propagation to dependents;
+- retries with a fresh history, and final failure reporting;
+- empty and length-capped model replies;
+- `wait` timers, and early wakes cancelling them;
+- mailbox backpressure and spawn limits;
+- crash recovery that doesn't re-run side-effecting tools;
+- shell cwd and timeout kill, including process-group escapes;
+- file-tool confinement;
+- memory dedup, supersede and search.
+
+Unit tests cover scheduler fairness and priority, context trimming, workspace path confinement, SSRF ranges, DDG parsing, HTML extraction, and goal cycle checks.

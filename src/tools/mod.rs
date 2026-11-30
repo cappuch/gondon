@@ -19,9 +19,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// How a tool ends the agent's turn. Complete/Fail end the goal; Sleep parks the agent until mail or a timer.
 pub enum Finish {
     Complete(Value),
     Fail(String),
+    Sleep(Duration),
 }
 
 pub struct ToolOut {
@@ -62,6 +64,15 @@ pub struct ToolCtx {
     pub cancel: CancellationToken,
 }
 
+/// Which agents a tool is offered to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Roles {
+    Any,
+    Orchestrator,
+    /// Goal lifecycle tools: the orchestrator has no goal and must never become terminal.
+    Subagent,
+}
+
 /// Implement to add a tool; register it in `ToolRegistry`. The core runtime needs no change.
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -70,8 +81,8 @@ pub trait Tool: Send + Sync {
     fn perm(&self) -> u16;
     /// Safe to re-run after a crash (no external side effects).
     fn idempotent(&self) -> bool;
-    fn orchestrator_only(&self) -> bool {
-        false
+    fn roles(&self) -> Roles {
+        Roles::Any
     }
     fn timeout(&self) -> Duration {
         Duration::from_secs(60)
@@ -79,7 +90,12 @@ pub trait Tool: Send + Sync {
     async fn call(&self, ctx: ToolCtx, args: Value) -> ToolOut;
 
     fn allowed(&self, perms: u16, orchestrator: bool) -> bool {
-        perms & self.perm() == self.perm() && (orchestrator || !self.orchestrator_only())
+        let role_ok = match self.roles() {
+            Roles::Any => true,
+            Roles::Orchestrator => orchestrator,
+            Roles::Subagent => !orchestrator,
+        };
+        perms & self.perm() == self.perm() && role_ok
     }
 }
 
@@ -90,7 +106,7 @@ pub struct FnTool {
     pub spec: ToolSpec,
     pub perm: u16,
     pub idempotent: bool,
-    pub orchestrator_only: bool,
+    pub roles: Roles,
     pub timeout: Duration,
     pub handler: Handler,
 }
@@ -106,8 +122,8 @@ impl Tool for FnTool {
     fn idempotent(&self) -> bool {
         self.idempotent
     }
-    fn orchestrator_only(&self) -> bool {
-        self.orchestrator_only
+    fn roles(&self) -> Roles {
+        self.roles
     }
     fn timeout(&self) -> Duration {
         self.timeout
@@ -134,7 +150,7 @@ pub(crate) fn tool(
         },
         perm,
         idempotent,
-        orchestrator_only: false,
+        roles: Roles::Any,
         timeout: Duration::from_secs(60),
         handler,
     }

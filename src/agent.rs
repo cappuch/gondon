@@ -118,6 +118,9 @@ pub struct AgentState {
     pub history: Option<Vec<Message>>,
     #[serde(skip)]
     pub queued: bool,
+    /// Bumped on each timed sleep; a timer fires only if its generation is still current.
+    #[serde(skip)]
+    pub sleep_gen: u64,
 }
 
 pub struct Agent {

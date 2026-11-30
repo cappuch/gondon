@@ -202,3 +202,47 @@ impl Scheduler {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RunQueue;
+
+    #[test]
+    fn busy_hierarchy_cannot_starve_another() {
+        let mut q = RunQueue::default();
+        for i in 0..100 {
+            q.push(1, 1000 + i, 100);
+        }
+        q.push(2, 2000, 100);
+        let first: Vec<u32> = (0..2).map(|_| q.pop().unwrap().0).collect();
+        assert!(
+            first.contains(&2000),
+            "the second hierarchy runs within the first two dispatches: {first:?}"
+        );
+    }
+
+    #[test]
+    fn priority_then_fifo_within_hierarchy() {
+        let mut q = RunQueue::default();
+        q.push(1, 10, 50);
+        q.push(1, 11, 200);
+        q.push(1, 12, 50);
+        let order: Vec<u32> = (0..3).map(|_| q.pop().unwrap().0).collect();
+        assert_eq!(order, vec![11, 10, 12]);
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn high_priority_hierarchy_gets_proportionally_more_turns() {
+        let mut q = RunQueue::default();
+        for i in 0..300 {
+            q.push(1, i, 255);
+            q.push(2, 1000 + i, 0);
+        }
+        let hi = (0..100).filter(|_| q.pop().unwrap().0 < 1000).count();
+        assert!(
+            hi > 90,
+            "priority 255 vs 0 should dominate dispatch, got {hi}/100"
+        );
+    }
+}

@@ -139,13 +139,21 @@ impl Store {
         let _ = rx.recv();
     }
 
-    /// Runs a read query on the blocking pool.
+    /// Runs a read query on the blocking pool after every write queued before the call has committed
+    /// (read-your-writes: callers publish/append and then immediately query).
     pub async fn read<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let c = self.read.clone();
-        Ok(tokio::task::spawn_blocking(move || f(&c.lock())).await??)
+        let (c, tx) = (self.read.clone(), self.tx.clone());
+        Ok(tokio::task::spawn_blocking(move || {
+            let (ack, done) = std::sync::mpsc::channel();
+            if tx.send(Op::Flush(ack)).is_ok() {
+                let _ = done.recv();
+            }
+            f(&c.lock())
+        })
+        .await??)
     }
 
     /// Synchronous read, for startup and blocking contexts.

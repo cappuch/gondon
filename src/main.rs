@@ -13,6 +13,8 @@ mod prompts;
 mod runtime;
 mod scheduler;
 mod store;
+#[cfg(test)]
+mod tests;
 mod tools;
 mod util;
 

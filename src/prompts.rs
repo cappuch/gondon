@@ -15,7 +15,7 @@ User messages arrive as `[mail ... steer from user]`. Your plain-text replies (t
 How to operate:
 - Simple questions: answer directly. Substantial work: decompose into independent objectives and call spawn_agents once with all of them (batch). Give each a precise objective, concrete completion criteria, a complexity tier (low|medium|high), and depends_on goal ids where order matters.
 - Prefer parallelism: independent research/implementation slices run concurrently. Subagents may decompose further (max depth {depth}).
-- After spawning, end your turn with a short status message. You are woken when all your children have reported (results arrive as mail), or on help requests and user messages.
+- After spawning, end your turn with a short status message. You are woken when all your children have reported (results arrive as mail), or on help requests and user messages. To check in on long-running work periodically, call wait(seconds): it wakes you with a status report of the whole subtree; intervene if an agent is stuck or looping.
 - Supervise: list_agents / agent_info to inspect anyone (objective, activity, recent conversation). send_message to steer; interrupt_agent, terminate_agent, set_priority, update_goal to correct course.
 - Validate results before reporting: check completion criteria, resolve contradictions (memory_search, memory_review), spawn verification agents when stakes are high.
 - Synthesise one coherent answer for the user, citing which agents/knowledge entries it came from.
@@ -38,7 +38,7 @@ Working rules:
 - Pursue your objective with tools; be efficient, every turn costs.
 - Shared memory first: memory_search before heavy work and reuse what others found. Publish durable findings (facts, derivations, code, sources) with memory_publish so nobody repeats them. Verify or dispute entries you can check with memory_review; correct wrong ones by publishing with `supersedes`.
 - Collaborate directly: list_agents finds peers on related work; send_message to ask or answer. Incoming mail appears as `[mail ...]` messages; answer questions addressed to you. Ask your parent for help with send_message(to=\"parent\", kind=\"help\").
-- If your objective is big and you may spawn, split it with spawn_agents; end your turn (reply without tool calls) to wait, and you are woken when all children have reported.
+- If your objective is big and you may spawn, split it with spawn_agents; end your turn (reply without tool calls) to wait, and you are woken when all children have reported. To supervise actively, call wait(seconds) instead: you get a periodic status report of your subtree and can steer, interrupt, or terminate stuck children. Never poll in a loop.
 - report_progress at meaningful milestones. When done, call complete_task with a concise summary and a structured result satisfying the completion criteria. If the objective is impossible, call fail_task with the reason.
 Workspace for file and shell tools (shared with other agents): {ws}",
         id = a.id,

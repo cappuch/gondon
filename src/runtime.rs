@@ -78,7 +78,7 @@ impl Runtime {
     ) -> anyhow::Result<Arc<Self>> {
         let t0 = Instant::now();
         std::fs::create_dir_all(&cfg.workspace)?;
-        let workspace = cfg.workspace.canonicalize()?;
+        let workspace = dunce::canonicalize(&cfg.workspace)?;
         let store = Arc::new(Store::open(&cfg.data_dir)?);
         let events = Arc::new(EventBus::new());
         let embedder =
@@ -187,7 +187,7 @@ impl Runtime {
     }
 
     /// Appends a conversation message (in-memory cache if loaded, SQLite always) and emits it.
-    fn append(&self, a: &Agent, hist: &mut Vec<Message>, msg: Message) {
+    pub(crate) fn append(&self, a: &Agent, hist: &mut Vec<Message>, msg: Message) {
         let seq = {
             let mut st = a.state.lock();
             st.hist_len += 1;
@@ -204,6 +204,7 @@ impl Runtime {
         hist.push(msg);
     }
 
+    /// Loads the full conversation (`Store::read` waits for this agent's queued writes to commit).
     async fn load_history(&self, id: AgentId) -> Vec<Message> {
         self.store
             .read(move |c| {
@@ -262,7 +263,12 @@ impl Runtime {
             }
             let mut mb = to.mailbox.lock();
             // Results and steering are never dropped: they are bounded by child count and supervisor actions.
-            if mb.len() >= cap && !matches!(mail.kind, MailKind::Result | MailKind::Steer) {
+            if mb.len() >= cap
+                && !matches!(
+                    mail.kind,
+                    MailKind::Result | MailKind::Steer | MailKind::System
+                )
+            {
                 if mail.kind == MailKind::Progress {
                     return "rejected";
                 }
@@ -467,6 +473,7 @@ impl Runtime {
             hist_len: 0,
             history: None,
             queued: false,
+            sleep_gen: 0,
         };
         let a = Arc::new(Agent {
             id: ORCHESTRATOR,
@@ -668,6 +675,7 @@ impl Runtime {
             hist_len: 0,
             history: None,
             queued: false,
+            sleep_gen: 0,
         };
         let a = Arc::new(Agent {
             id,
@@ -725,6 +733,8 @@ impl Runtime {
         let (cancel, cached) = {
             let mut st = a.state.lock();
             st.queued = false;
+            // Any wake voids a pending wait() timer; the agent can call wait again.
+            st.sleep_gen += 1;
             if st.status.terminal() || st.status == Status::Blocked {
                 return;
             }
@@ -857,7 +867,10 @@ impl Runtime {
                 .await;
         let mut finish = None;
         for (c, out) in calls.iter().zip(outs) {
-            if out.finish.is_some() {
+            // Complete/Fail outrank Sleep regardless of call order in the batch.
+            if matches!(out.finish, Some(Finish::Complete(_) | Finish::Fail(_)))
+                || (finish.is_none() && out.finish.is_some())
+            {
                 finish = out.finish;
             }
             let text = clip_note(out.text, self.cfg.tools.output_chars);
@@ -878,6 +891,7 @@ impl Runtime {
                 self.complete(&a, v)
             }
             Some(Finish::Fail(e)) => self.fail(&a, e, false),
+            Some(Finish::Sleep(d)) => self.sleep_for(&a, hist, d),
             None if cancel.is_cancelled() => self.interrupted(&a, hist),
             None => {
                 a.state.lock().history = Some(hist);
@@ -927,6 +941,91 @@ impl Runtime {
         if pending_wake {
             self.enqueue(a);
         }
+    }
+
+    /// Parks the agent for `d`. Mail still wakes it early (normal rules); otherwise a timer wakes it with a
+    /// status report of its subtree. A generation counter voids timers from earlier sleeps.
+    fn sleep_for(self: &Arc<Self>, a: &Arc<Agent>, hist: Vec<Message>, d: Duration) {
+        let generation = {
+            let mut st = a.state.lock();
+            st.sleep_gen += 1;
+            st.sleep_gen
+        };
+        self.sleep(
+            a,
+            hist,
+            &format!("monitoring; next check in {}s", d.as_secs()),
+        );
+        let (rt, a) = (self.clone(), a.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(d).await;
+            {
+                let st = a.state.lock();
+                if st.sleep_gen != generation || st.status != Status::Waiting {
+                    return;
+                }
+            }
+            let body = format!(
+                "Timer elapsed ({}s). {}",
+                d.as_secs(),
+                rt.subtree_report(&a)
+            );
+            let mail = Arc::new(Mail {
+                id: rt.channels.next_mail_id(),
+                from: None,
+                to: format!("agent:{}", a.id),
+                kind: MailKind::System,
+                body,
+                ts: now_ms(),
+                goal_id: None,
+            });
+            rt.deliver(&a, mail);
+        });
+    }
+
+    /// Compact status of the agent's descendants (depth-first, capped) for monitoring check-ins.
+    pub fn subtree_report(&self, a: &Agent) -> String {
+        let mut out = String::from("Subtree status:");
+        let mut stack: Vec<(AgentId, usize)> = a
+            .state
+            .lock()
+            .children
+            .iter()
+            .rev()
+            .map(|c| (*c, 1))
+            .collect();
+        let mut n = 0;
+        while let Some((id, depth)) = stack.pop() {
+            let Some(c) = self.registry.get(id) else {
+                continue;
+            };
+            n += 1;
+            if n > 60 {
+                out.push_str(&format!("\n… {} more (use list_agents)", stack.len() + 1));
+                break;
+            }
+            let st = c.state.lock();
+            let progress = st
+                .goal_id
+                .and_then(|g| self.goals.get(g))
+                .map(|g| g.progress)
+                .unwrap_or(0.0);
+            out.push_str(&format!(
+                "\n{}- agent {} {} [{}] {:.0}% turns={} | {}",
+                "  ".repeat(depth - 1),
+                id,
+                st.name,
+                st.status.as_str(),
+                progress * 100.0,
+                st.turns,
+                clip(&st.activity, 100)
+            ));
+            stack.extend(st.children.iter().rev().map(|k| (*k, depth + 1)));
+        }
+        if n == 0 {
+            out.push_str(" no children.");
+        }
+        out
     }
 
     fn interrupted(&self, a: &Agent, hist: Vec<Message>) {
@@ -1240,7 +1339,7 @@ impl Runtime {
                         id: self.channels.next_mail_id(),
                         from: None,
                         to: format!("agent:{}", agent.id),
-                        kind: MailKind::Result,
+                        kind: MailKind::System,
                         body,
                         ts: now_ms(),
                         goal_id: Some(g.id),
@@ -1422,7 +1521,7 @@ impl Runtime {
                 && self.live_children(&a) == 0
                 && !a.state.lock().children.is_empty()
             {
-                let mail = Arc::new(Mail { id: self.channels.next_mail_id(), from: None, to: format!("agent:{}", a.id), kind: MailKind::Steer, body: "Gondon restarted. Your children have finished; inspect them with agent_info and complete your goal.".into(), ts: now_ms(), goal_id: None });
+                let mail = Arc::new(Mail { id: self.channels.next_mail_id(), from: None, to: format!("agent:{}", a.id), kind: MailKind::System, body: "Gondon restarted. Your children have finished; inspect them with agent_info and complete your goal.".into(), ts: now_ms(), goal_id: None });
                 self.deliver(&a, mail);
             }
         }
