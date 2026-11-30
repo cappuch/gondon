@@ -914,6 +914,7 @@ impl Runtime {
                 Some(ORCHESTRATOR),
                 json!({"role": "orchestrator", "text": text, "ts": ts}),
             );
+            a.state.lock().error = None;
             return self.sleep(a, hist, "waiting for user");
         }
         let live = self.live_children(a);
@@ -1523,6 +1524,7 @@ impl Runtime {
             if id == ORCHESTRATOR && st.status.terminal() {
                 st.status = Status::Waiting;
                 st.activity = "waiting for user".into();
+                st.error = None;
             }
             for c in &st.channels {
                 self.channels.join(c, id, None);
