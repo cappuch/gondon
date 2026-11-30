@@ -701,6 +701,33 @@ async fn shell_runs_in_workspace_and_timeout_kills() {
     assert_eq!(slept["reason"], "timeout");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_kills_descendants_that_left_the_process_group() {
+    // perl moves itself into a new process group (as `timeout`/`setsid` do), records its pid, then hangs.
+    let cmd =
+        r#"perl -e 'setpgrp(0,0); open(F,">escapee.pid"); print F $$; close F; sleep 300' & wait"#;
+    let fake = Fake::workers(0, move |c| match c.n {
+        0 => tools(vec![("shell", json!({"command": cmd, "timeout_s": 2}))]),
+        _ => complete("done"),
+    });
+    let rt = start(config(&test_dir("escape")), fake).await;
+    let a = rt.spawn(&orch(&rt), vec![spec("escape")]).unwrap();
+    let id = a[0]["agent_id"].as_u64().unwrap() as AgentId;
+    until(&rt, "completes", || status(&rt, id) == Status::Completed).await;
+    let pid: i32 = std::fs::read_to_string(rt.workspace.join("escapee.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!alive, "process {pid} escaped the timeout kill");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn file_tools_round_trip_and_refuse_escapes() {
     let seen = Arc::new(Mutex::new(vec![]));

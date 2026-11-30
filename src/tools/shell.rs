@@ -174,13 +174,39 @@ fn scrub_env(c: &mut Command, ws: &Path, agent: u32) {
     c.creation_flags(0x0000_0200 | 0x0800_0000); // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
 }
 
-/// Kills the command and everything it started.
+/// Kills the command and everything it started, including descendants that moved to their own process
+/// group (`timeout`, `setsid`, job control), which a process-group kill alone misses.
 async fn kill_tree(pid: u32) {
     #[cfg(unix)]
-    // Negative pid: the whole process group (the child leads its own group).
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        let mut tree = vec![pid];
+        let mut i = 0;
+        while i < tree.len() {
+            let parent = sysinfo::Pid::from_u32(tree[i]);
+            tree.extend(
+                sys.processes()
+                    .iter()
+                    .filter(|(_, p)| p.parent() == Some(parent))
+                    .map(|(c, _)| c.as_u32()),
+            );
+            i += 1;
+        }
+        // Stop everything first so nothing forks replacements mid-kill, then kill.
+        for p in &tree {
+            unsafe { libc::kill(*p as i32, libc::SIGSTOP) };
+        }
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        for p in &tree {
+            unsafe { libc::kill(*p as i32, libc::SIGKILL) };
+        }
+    })
+    .await;
     #[cfg(windows)]
     let _ = Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
