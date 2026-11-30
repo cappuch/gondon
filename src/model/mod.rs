@@ -163,12 +163,14 @@ pub struct ModelRouter {
 
 impl ModelRouter {
     pub fn new(cfg: &Config, scripted_hooks: Option<Arc<dyn Provider>>) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .build()?;
         let mut slots = HashMap::new();
         for p in &cfg.providers {
             let key = p.api_key_env.as_ref().and_then(|k| std::env::var(k).ok());
+            // One client per provider: each carries its own User-Agent.
+            let http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent(&p.user_agent)
+                .build()?;
             let provider: Arc<dyn Provider> = match p.kind {
                 ProviderKind::Openai => Arc::new(openai::OpenAi::new(http.clone(), p, key)),
                 ProviderKind::Anthropic => {
@@ -316,7 +318,24 @@ impl ModelRouter {
 
 /// Classifies an HTTP status into retryable vs fatal.
 pub(crate) fn http_error(status: reqwest::StatusCode, body: String) -> ModelError {
-    let msg = format!("HTTP {status}: {}", crate::util::clip(&body, 800));
+    let detail = if body.contains("challenges.cloudflare.com")
+        || body.contains("<title>Just a moment")
+    {
+        "blocked by the provider's Cloudflare bot challenge before reaching the API (typically the server's IP, \
+         e.g. a cloud/datacenter range, is challenged); allowlist this IP at the provider or route through a proxy"
+            .to_string()
+    } else if body.trim_start().starts_with('<') {
+        // An HTML error page from a proxy/CDN: keep the title, drop the markup.
+        let title = body
+            .split("<title>")
+            .nth(1)
+            .and_then(|t| t.split("</title>").next())
+            .unwrap_or("HTML error page");
+        format!("non-API HTML response: {}", title.trim())
+    } else {
+        crate::util::clip(&body, 800).to_string()
+    };
+    let msg = format!("HTTP {status}: {detail}");
     if status.as_u16() == 429 || status.as_u16() == 408 || status.is_server_error() {
         ModelError::Retryable(msg)
     } else {

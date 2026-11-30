@@ -13,7 +13,8 @@ dashmap = "6"
 bytes = "1"
 futures = "0.3"
 parking_lot = "0.12"
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "gzip", "form"] }
+# socks: honour ALL_PROXY/HTTPS_PROXY=socks5h://… (e.g. route model traffic off a Cloudflare-challenged cloud IP).
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "gzip", "form", "socks"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 safetensors = "0.8"
 scraper = "0.29"

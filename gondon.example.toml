@@ -21,6 +21,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 max_concurrency = 8        # simultaneous requests; independent of agent count
 max_retries = 3
 timeout_s = 300
+# user_agent = "Mozilla/5.0 ..."   # default "gondon/<version>"; set a browser UA if a Cloudflare-fronted gateway 403s with "Just a moment..."
 [providers.models."claude-sonnet-4-5"]
 input_per_mtok = 3.0
 output_per_mtok = 15.0

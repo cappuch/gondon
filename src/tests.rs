@@ -462,6 +462,40 @@ async fn empty_response_is_nudged_not_treated_as_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn orchestrator_model_error_is_reported_and_recoverable() {
+    let fake = Fake::new(0, |c| match c.n {
+        0 => Err("HTTP 403 Forbidden: Just a moment...".into()),
+        _ => text("back online"),
+    });
+    let rt = start(config(&test_dir("orch-error")), fake.clone()).await;
+    rt.user_chat("hello".into());
+    until(&rt, "error reported", || {
+        fake.calls(0) == 1 && status(&rt, 0) == Status::Waiting
+    })
+    .await;
+    rt.user_chat("again".into());
+    until(&rt, "retried on next message", || {
+        fake.calls(0) == 2 && status(&rt, 0) == Status::Waiting
+    })
+    .await;
+    rt.store.flush();
+    let chat: Vec<String> = rt
+        .store
+        .read_sync(|c| {
+            let mut s =
+                c.prepare("SELECT text FROM chat WHERE role = 'orchestrator' ORDER BY id")?;
+            s.query_map([], |r| r.get(0))?.collect()
+        })
+        .unwrap();
+    assert_eq!(chat.len(), 2, "{chat:?}");
+    assert!(
+        chat[0].starts_with("Error: ") && chat[0].contains("403"),
+        "{chat:?}"
+    );
+    assert_eq!(chat[1], "back online");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wait_timer_wakes_with_subtree_report() {
     let seen = Arc::new(Mutex::new(String::new()));
     let s2 = seen.clone();

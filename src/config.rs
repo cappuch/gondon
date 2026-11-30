@@ -59,6 +59,9 @@ pub struct ProviderCfg {
     pub models: HashMap<String, ModelInfo>,
     /// Scripted provider only: simulated model latency.
     pub latency_ms: u64,
+    /// User-Agent sent to this provider. Some gateways sit behind Cloudflare bot rules that challenge
+    /// unknown agents from datacenter IPs; set a browser UA here if requests get a "Just a moment..." 403.
+    pub user_agent: String,
 }
 
 impl Default for ProviderCfg {
@@ -73,6 +76,12 @@ impl Default for ProviderCfg {
             max_retries: 3,
             models: HashMap::new(),
             latency_ms: 50,
+            user_agent: concat!(
+                "gondon/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://github.com/cappuch/gondon)"
+            )
+            .into(),
         }
     }
 }

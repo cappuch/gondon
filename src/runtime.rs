@@ -923,6 +923,32 @@ impl Runtime {
         self.complete(a, json!({"summary": text}));
     }
 
+    /// The orchestrator is the user's only entry point, so it never becomes terminal: a failed turn
+    /// (provider down, auth, Cloudflare block...) is reported in chat and it goes back to waiting with its
+    /// history and subagents intact. The user's next message retries.
+    fn orchestrator_error(self: &Arc<Self>, a: &Arc<Agent>, err: &str) {
+        let text = format!("Error: {err}");
+        let ts = now_ms();
+        self.store.put(Op::Chat {
+            role: "orchestrator",
+            text: text.clone(),
+            ts,
+        });
+        self.events.emit(
+            "chat",
+            Some(ORCHESTRATOR),
+            json!({"role": "orchestrator", "text": text, "ts": ts}),
+        );
+        {
+            let mut st = a.state.lock();
+            st.status = Status::Waiting;
+            st.activity = "error; send a message to retry".into();
+            st.error = Some(clip(err, 2000).to_string());
+        }
+        tracing::warn!(%err, "orchestrator turn failed; waiting for user");
+        self.persist(a);
+    }
+
     /// Ends the turn: drop the history cache (idle agents keep no conversation in RAM) and re-check mail.
     fn sleep(&self, a: &Agent, hist: Vec<Message>, why: &str) {
         drop(hist);
@@ -1247,6 +1273,9 @@ impl Runtime {
         if a.state.lock().status.terminal() {
             return;
         }
+        if a.id == ORCHESTRATOR {
+            return self.orchestrator_error(a, &err);
+        }
         let gid = a.state.lock().goal_id;
         let retry = retryable
             && gid.and_then(|g| self.goals.get(g)).is_some_and(|g| {
@@ -1489,6 +1518,11 @@ impl Runtime {
                 st.status = Status::Waiting;
                 st.activity = "resuming after restart".into();
                 resume.push(id);
+            }
+            // Databases written before the orchestrator was made unkillable may hold it in a terminal state.
+            if id == ORCHESTRATOR && st.status.terminal() {
+                st.status = Status::Waiting;
+                st.activity = "waiting for user".into();
             }
             for c in &st.channels {
                 self.channels.join(c, id, None);
