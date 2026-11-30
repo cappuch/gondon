@@ -1,10 +1,12 @@
-// Gondon CLI: `serve` runs the orchestrator + web GUI; `bench` measures framework overhead with the scripted model.
+// Gondon CLI: `serve` runs the orchestrator + web GUI; `bench` measures framework overhead with the scripted model;
+// `gate` is a PIN-gated proxy for exposing a running instance publicly.
 
 mod agent;
 mod api;
 mod bench;
 mod config;
 mod events;
+mod gate;
 mod goals;
 mod irc;
 mod memory;
@@ -42,11 +44,14 @@ async fn main() -> anyhow::Result<()> {
     match args.get(1).map(String::as_str) {
         Some("serve") | None => serve(&args).await,
         Some("bench") => bench::run(&args).await,
+        Some("gate") => gate::run(&args).await,
         Some("example-config") => {
             print!("{}", include_str!("../gondon.example.toml"));
             Ok(())
         }
-        Some(other) => anyhow::bail!("unknown command {other}; use serve | bench | example-config"),
+        Some(other) => {
+            anyhow::bail!("unknown command {other}; use serve | bench | gate | example-config")
+        }
     }
 }
 

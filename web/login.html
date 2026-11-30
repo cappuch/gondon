@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gondon · locked</title>
+<style>
+:root { --bg:#0d1117; --bg2:#161b22; --bg3:#1f2630; --bd:#30363d; --fg:#c9d1d9; --dim:#8b949e; --acc:#58a6ff; --ok:#3fb950; --err:#f85149;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+* { box-sizing: border-box; }
+html, body { margin:0; height:100%; background:radial-gradient(1200px 600px at 50% -10%, #1a2433 0%, var(--bg) 60%); color:var(--fg);
+  font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; }
+body { display:flex; align-items:center; justify-content:center; }
+.card { width:min(420px, 92vw); padding:34px 30px 28px; background:var(--bg2); border:1px solid var(--bd); border-radius:14px;
+  box-shadow:0 20px 60px rgba(0,0,0,.45); text-align:center; }
+.brand { font-weight:800; letter-spacing:1px; color:var(--acc); font-size:22px; }
+.sub { color:var(--dim); margin:6px 0 26px; }
+.pin { display:flex; gap:10px; justify-content:center; }
+.pin input { width:48px; height:60px; border-radius:10px; border:1px solid var(--bd); background:var(--bg3); color:var(--fg);
+  font:600 26px var(--mono); text-align:center; caret-color:var(--acc); outline:none; transition:border-color .12s, box-shadow .12s, transform .12s; }
+.pin input:focus { border-color:var(--acc); box-shadow:0 0 0 3px rgba(88,166,255,.25); }
+.pin input.filled { border-color:#3b4a5e; }
+.pin.ok input { border-color:var(--ok); box-shadow:0 0 0 3px rgba(63,185,80,.25); }
+.pin.bad input { border-color:var(--err); }
+.pin.bad { animation:shake .38s; }
+@keyframes shake { 0%,100%{transform:translateX(0)} 20%{transform:translateX(-9px)} 40%{transform:translateX(8px)} 60%{transform:translateX(-6px)} 80%{transform:translateX(4px)} }
+.msg { min-height:20px; margin-top:18px; color:var(--dim); font-size:13px; }
+.msg.err { color:var(--err); }
+.msg.ok { color:var(--ok); }
+.pin input:disabled { opacity:.6; }
+</style>
+</head>
+<body>
+<form class="card" id="f" autocomplete="off">
+  <div class="brand">GONDON</div>
+  <div class="sub">Enter PIN to continue</div>
+  <div class="pin" id="pin"></div>
+  <div class="msg" id="msg"></div>
+</form>
+<script>
+const N = 6, pin = document.getElementById('pin'), msg = document.getElementById('msg');
+const boxes = Array.from({ length: N }, (_, i) => {
+  const b = document.createElement('input');
+  Object.assign(b, { inputMode: 'numeric', maxLength: 1, autocomplete: i ? 'off' : 'one-time-code', ariaLabel: `PIN digit ${i + 1}` });
+  pin.appendChild(b);
+  return b;
+});
+const value = () => boxes.map(b => b.value).join('');
+const sync = () => boxes.forEach(b => b.classList.toggle('filled', !!b.value));
+const focus = i => { const b = boxes[Math.max(0, Math.min(N - 1, i))]; b.focus(); b.select(); };
+
+// Writes digits starting at box i, advancing focus; submits once all boxes are filled.
+function fill(i, digits) {
+  for (const d of digits) { if (i >= N) break; boxes[i++].value = d; }
+  sync();
+  if (value().length === N) submit(); else focus(i);
+}
+
+boxes.forEach((b, i) => {
+  b.addEventListener('input', () => {
+    const d = b.value.replace(/\D/g, '');
+    b.value = '';
+    if (d) fill(i, d); else sync();
+  });
+  b.addEventListener('keydown', e => {
+    if (e.key === 'Backspace') {
+      e.preventDefault();
+      if (b.value) b.value = ''; else if (i) { boxes[i - 1].value = ''; focus(i - 1); }
+      sync(); clearState();
+    } else if (e.key === 'ArrowLeft') { e.preventDefault(); focus(i - 1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); focus(i + 1); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (value().length === N) submit(); }
+  });
+  b.addEventListener('paste', e => {
+    e.preventDefault();
+    fill(i, (e.clipboardData.getData('text') || '').replace(/\D/g, ''));
+  });
+  b.addEventListener('focus', () => b.select());
+});
+
+function clearState() { pin.classList.remove('bad', 'ok'); msg.className = 'msg'; msg.textContent = ''; }
+
+let busy = false;
+async function submit() {
+  if (busy) return;
+  busy = true; clearState();
+  boxes.forEach(b => b.disabled = true);
+  msg.textContent = 'Checking…';
+  try {
+    const r = await fetch('/auth', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pin: value() }) });
+    if (r.ok) {
+      pin.classList.add('ok'); msg.className = 'msg ok'; msg.textContent = 'Unlocked';
+      // Same URL (hash included): the server now serves the app instead of this page.
+      setTimeout(() => location.reload(), 250);
+      return;
+    }
+    const body = await r.json().catch(() => ({}));
+    fail(body.error || (r.status === 429 ? 'Too many attempts. Try again later.' : 'Wrong PIN'));
+  } catch {
+    fail('Network error');
+  }
+}
+
+function fail(text) {
+  busy = false;
+  boxes.forEach(b => { b.disabled = false; b.value = ''; });
+  sync();
+  void pin.offsetWidth; // restart the shake animation
+  pin.classList.add('bad');
+  msg.className = 'msg err'; msg.textContent = text;
+  focus(0);
+}
+
+document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); if (value().length === N) submit(); });
+focus(0);
+</script>
+</body>
+</html>
