@@ -17,9 +17,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Debug profile: tests don't need LTO'd release builds, and clippy/test/bench share one set of artifacts.
       - name: clippy
-        run: cargo clippy --release --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: test
-        run: cargo test --release
+        run: cargo test --locked
       - name: bench smoke (100 agents, scripted model)
-        run: cargo run --release -- bench --agents 100 --latency-ms 50
+        run: cargo run --locked -- bench --agents 100 --latency-ms 50

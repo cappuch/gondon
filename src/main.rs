@@ -30,23 +30,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-fn main() -> anyhow::Result<()> {
-    // Sandbox launcher: no runtime, no logging; just the sandboxed command's exit code.
-    #[cfg(windows)]
-    {
-        let args: Vec<String> = std::env::args().collect();
-        if args.get(1).map(String::as_str) == Some(sandbox_win::LAUNCHER_ARG) {
-            std::process::exit(sandbox_win::launch(&args[2..]).unwrap_or_else(|e| {
-                eprintln!("gondon sandbox: {e}");
-                126
-            }));
-        }
-    }
-    run()
-}
-
 #[tokio::main]
-async fn run() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

@@ -1,7 +1,8 @@
 name: build
 
 # Every push/PR: build release binaries for all platforms and attach them as workflow artifacts.
-# Pushing a tag `v*` also publishes them as a GitHub Release.
+# Every push to main publishes them as a GitHub Release automatically, tagged <commit date UTC>.<short sha>
+# (e.g. 2025-11-30.a1b2c3d). Pushing your own `v*` tag releases under that tag.
 on:
   push:
     branches: ["**"]
@@ -33,14 +34,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          # Only main writes the cache, so every branch/PR starts from main's warm dependency builds.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --profile dist --locked --target ${{ matrix.target }}
       - name: package
         shell: bash
         run: |
           dir=gondon-${{ matrix.name }}
           mkdir "$dir"
-          cp target/${{ matrix.target }}/release/gondon${{ matrix.exe }} "$dir/"
+          cp target/${{ matrix.target }}/dist/gondon${{ matrix.exe }} "$dir/"
           cp README.md gondon.example.toml "$dir/"
           if [ "${{ matrix.exe }}" = ".exe" ]; then
             7z a "$dir.zip" "$dir" >/dev/null
@@ -55,10 +58,18 @@ jobs:
           path: ${{ env.ASSET }}
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "TAG=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d).$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -67,5 +78,9 @@ jobs:
         run: cd dist && sha256sum * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: Gondon ${{ env.TAG }}
           files: dist/*
           generate_release_notes: true
+          make_latest: true

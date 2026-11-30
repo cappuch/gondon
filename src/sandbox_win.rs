@@ -57,6 +57,23 @@ pub const NAME: &str = "job+low-integrity";
 /// Hidden subcommand that turns this executable into the sandbox launcher.
 pub const LAUNCHER_ARG: &str = "__sandbox";
 
+/// Runs before `main` (CRT static initializer) in every binary built from this crate, including the
+/// test harness, so `current_exe() __sandbox …` always reaches the launcher.
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static LAUNCHER_HOOK: extern "C" fn() = launcher_hook;
+
+extern "C" fn launcher_hook() {
+    let mut args = std::env::args();
+    if args.nth(1).as_deref() == Some(LAUNCHER_ARG) {
+        let rest: Vec<String> = args.collect();
+        std::process::exit(launch(&rest).unwrap_or_else(|e| {
+            eprintln!("gondon sandbox: {e}");
+            126
+        }));
+    }
+}
+
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
